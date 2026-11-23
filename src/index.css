@@ -1,0 +1,120 @@
+/*! Hallmark · theme: furrow · pre-emit critique: P5 H5 E5 S5 R5 V4 · weakest: V, balanced dense ethnographic workspace by splitting ruled index and notebook canvas */
+@import "tailwindcss";
+
+:root {
+  --color-paper: #F4F1EA;
+  --color-paper-2: #FAF8F3;
+  --color-paper-3: #EAE5D9;
+  --color-ink: #221F1B;
+  --color-ink-2: #3D3831;
+  --color-muted: #6E665B;
+  --color-rule: #DCD5C7;
+  --color-dot: #D5CEC0;
+  --color-scroll: #CFC7B8;
+  --color-scroll-hover: #B5AC9B;
+  --color-accent: #C85A32;
+  --color-accent-soft: #F5E3DC;
+  --color-green: #2F6F4E;
+  --color-green-soft: #E1EFE7;
+  --color-cobalt: #2B5B84;
+  --color-cobalt-soft: #E2ECF5;
+  --color-amber: #A66E1E;
+  --color-amber-soft: #F7ECDA;
+  --color-fault: #B83A3A;
+  --color-fault-soft: #F9E3E3;
+
+  --font-serif: "Charter", "Iowan Old Style", "Newsreader", "Palatino Linotype", Georgia, serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  font-family: var(--font-sans);
+  background-color: var(--color-paper);
+  color: var(--color-ink);
+  margin: 0;
+  padding: 0;
+  overflow-x: clip;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Prevent iOS Safari & mobile browsers from auto-zooming viewport on input focus */
+@media (max-width: 768px) {
+  input[type="text"],
+  input[type="email"],
+  input[type="password"],
+  input[type="search"],
+  input[type="datetime-local"],
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+.pb-safe {
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom));
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+.font-ethno-serif {
+  font-family: var(--font-serif);
+  line-height: 1.72;
+  letter-spacing: -0.003em;
+}
+
+.font-ethno-display {
+  font-family: var(--font-serif);
+  letter-spacing: -0.02em;
+}
+
+.font-ethno-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Notebook ruled subtle background for fieldnote writing */
+.notebook-paper {
+  background-color: var(--color-paper-2);
+  background-image: radial-gradient(var(--color-dot) 0.75px, transparent 0.75px);
+  background-size: 20px 20px;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--color-scroll);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-scroll-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
