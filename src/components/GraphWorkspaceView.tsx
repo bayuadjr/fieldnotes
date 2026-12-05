@@ -667,7 +667,7 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
       {/* Left 8 Columns: Interactive Force Graph Canvas */}
       <div className="lg:col-span-8 flex flex-col bg-[#FAF8F3] border border-[#DCD5C7] rounded-lg overflow-hidden relative">
         {/* Top Graph Control Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 p-3 border-b border-[#DCD5C7] bg-[#F4F1EA]">
+        <div data-tour="graph-canvas" className="flex flex-wrap items-center justify-between gap-2 p-3 border-b border-[#DCD5C7] bg-[#F4F1EA]">
           <div className="flex items-center gap-1.5">
             <button
               type="button"

@@ -769,7 +769,7 @@ export const FieldnoteEditor: React.FC<FieldnoteEditorProps> = ({
         {/* GOOGLE COLAB-STYLE CELL INSERTION BAR (+ Teks | + Wwc | + Ruang) */}
         {/* ================================================================ */}
         {isEditable && (
-          <div className="pt-1 flex flex-wrap items-center gap-2">
+          <div data-tour="cell-toolbar" className="pt-1 flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => handleAddCell('text')}
@@ -1160,7 +1160,7 @@ export const FieldnoteEditor: React.FC<FieldnoteEditorProps> = ({
       {/* 2. Tags & Catatan Terkait (Related / Backlinks ala Zotero)         */}
       {/* 3. Status Bar (Kata / Sel / Auto-Save)                             */}
       {/* ================================================================== */}
-      <footer className="bg-[#F4F1EA] border-t border-[#DCD5C7] divide-y divide-[#DCD5C7]">
+      <footer data-tour="note-footer" className="bg-[#F4F1EA] border-t border-[#DCD5C7] divide-y divide-[#DCD5C7]">
         {/* 1. Catatan Kaki & Sumber Teori */}
         <div className="px-4 sm:px-6 py-3 space-y-1.5">
           <label className="text-[11px] font-semibold text-[#3D3831] flex items-center gap-1.5">

@@ -119,7 +119,7 @@ export const FolderAiPanel: React.FC<FolderAiPanelProps> = ({
       {/* AI FEATURE 1: ABSTRAK OTOMATIS FOLDER                              */}
       {/* ================================================================== */}
       <section className="lg:col-span-6 bg-[#FAF8F3] border border-[#DCD5C7] rounded-lg p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#DCD5C7]">
+        <div data-tour="ai-panel" className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#DCD5C7]">
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-[#2B5B84]" />
             <h3 className="text-sm font-semibold text-[#221F1B]">

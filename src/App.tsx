@@ -57,6 +57,11 @@ import {
   type ActiveVaultType,
 } from './components/ZoteroSidebar';
 import { FolderAiPanel } from './components/FolderAiPanel';
+import {
+  buildFieldnotesTourSteps,
+  FieldnotesTourProvider,
+  TourLauncherAndAutoStart,
+} from './components/FieldnotesTour';
 
 const ACTIVE_USER_STORAGE = 'fieldnotes_active_researcher_id';
 
@@ -74,6 +79,19 @@ export const App: React.FC = () => {
   // Obsidian-style Separate Vault State ('personal' | 'team')
   const [activeVault, setActiveVault] = useState<ActiveVaultType>('team');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(max-width: 1023px)').matches
+      : false
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
+    setIsMobileViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   // Navigation state
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
@@ -470,6 +488,89 @@ export const App: React.FC = () => {
     showToast(`Salinan "${personalCopy.title}" tersimpan di Vault Pribadi.`);
   };
 
+  const tourSteps = useMemo(
+    () =>
+      buildFieldnotesTourSteps(
+        {
+          openSidebarOnMobile: () => {
+            if (window.innerWidth < 1024) {
+              setIsMobileSidebarOpen(true);
+            }
+          },
+          closeSidebarOnMobile: () => {
+            setIsMobileSidebarOpen(false);
+          },
+          ensureActiveFolder: () => {
+            const target =
+              activeProject || activeVaultProjects[0] || userFolders[0] || null;
+            if (target) {
+              setActiveVault(target.is_team_lobby ? 'team' : 'personal');
+              setActiveProjectId(target.id);
+              setShowPersonalGraph(false);
+              setActiveTab('notes');
+            }
+          },
+          switchToNotesEditor: () => {
+            const target =
+              activeProject || activeVaultProjects[0] || userFolders[0] || null;
+            if (target) {
+              setActiveVault(target.is_team_lobby ? 'team' : 'personal');
+              setActiveProjectId(target.id);
+              setShowPersonalGraph(false);
+              const targetNote =
+                allNotes.find(
+                  (n) =>
+                    n.id === activeNoteId &&
+                    n.project_id === target.id &&
+                    n.author_id === currentUser?.id
+                ) ||
+                allNotes.find(
+                  (n) =>
+                    n.project_id === target.id && n.author_id === currentUser?.id
+                ) ||
+                allNotes.find(
+                  (n) => n.id === activeNoteId && n.project_id === target.id
+                ) ||
+                allNotes.find((n) => n.project_id === target.id);
+              if (targetNote) setActiveNoteId(targetNote.id);
+            }
+            setActiveTab('notes');
+            setMobileNotesView('editor');
+          },
+          switchToGraph: () => {
+            const target =
+              activeProject || activeVaultProjects[0] || userFolders[0] || null;
+            if (target) {
+              setActiveVault(target.is_team_lobby ? 'team' : 'personal');
+              setActiveProjectId(target.id);
+              setShowPersonalGraph(false);
+            }
+            setActiveTab('graph');
+          },
+          switchToAi: () => {
+            const target =
+              activeProject || activeVaultProjects[0] || userFolders[0] || null;
+            if (target) {
+              setActiveVault(target.is_team_lobby ? 'team' : 'personal');
+              setActiveProjectId(target.id);
+              setShowPersonalGraph(false);
+            }
+            setActiveTab('ai');
+          },
+        },
+        isMobileViewport
+      ),
+    [
+      activeProject,
+      activeVaultProjects,
+      userFolders,
+      allNotes,
+      activeNoteId,
+      currentUser?.id,
+      isMobileViewport,
+    ]
+  );
+
   if (isLoading) {
     return (
       <div className="min-h-screen bg-[#F4F1EA] flex items-center justify-center text-sm font-ethno-mono text-[#3D3831]">
@@ -488,7 +589,13 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen bg-[#F4F1EA] text-[#221F1B] flex flex-col">
+    <FieldnotesTourProvider
+      steps={tourSteps}
+      onFinishTour={() => {
+        setIsMobileSidebarOpen(false);
+      }}
+    >
+      <div className="min-h-screen bg-[#F4F1EA] text-[#221F1B] flex flex-col">
       {/* ================================================================== */}
       {/* TOP GLOBAL HEADER BAR                                              */}
       {/* ================================================================== */}
@@ -507,6 +614,7 @@ export const App: React.FC = () => {
 
             <button
               type="button"
+              data-tour="header-brand"
               onClick={() => {
                 setActiveProjectId(null);
                 setShowPersonalGraph(false);
@@ -537,10 +645,13 @@ export const App: React.FC = () => {
             )}
           </div>
 
-          {/* Right: User Profile & Settings */}
+          {/* Right: Tour Guide, User Profile & Settings */}
           <div className="flex items-center gap-1.5 shrink-0">
+            <TourLauncherAndAutoStart enabled={Boolean(currentUser)} />
+
             <button
               type="button"
+              data-tour="settings-btn"
               onClick={() => setShowSettingsModal(true)}
               className="flex items-center gap-2 bg-[#F4F1EA] hover:bg-[#EAE5D9] border border-[#DCD5C7] rounded-md px-2.5 py-1.5 text-xs transition cursor-pointer"
               title="Pengaturan"
@@ -921,7 +1032,7 @@ export const App: React.FC = () => {
 
               {/* Clean Folder Navigation Tabs */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DCD5C7] pb-2">
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div data-tour="folder-tabs" className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setActiveTab('notes')}
@@ -1384,5 +1495,6 @@ export const App: React.FC = () => {
         />
       )}
     </div>
+    </FieldnotesTourProvider>
   );
 };

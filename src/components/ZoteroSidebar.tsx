@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -58,6 +58,19 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
 }) => {
   const [vaultMenuOpen, setVaultMenuOpen] = useState(false);
   const [expandedFolderIds, setExpandedFolderIds] = useState<Record<string, boolean>>({});
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(min-width: 1024px)').matches
+      : true
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   const visibleProjects =
     activeVault === 'personal' ? personalProjects : teamProjects;
@@ -95,6 +108,7 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
+            data-tour="vault-switcher"
             onClick={() => setVaultMenuOpen((o) => !o)}
             className="flex-1 px-2.5 py-2 rounded-md bg-[#FAF8F3] border border-[#221F1B] hover:bg-white text-left flex items-center justify-between gap-2 cursor-pointer transition"
           >
@@ -243,7 +257,7 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
       {/* ================================================================ */}
       {/* ZOTERO / OBSIDIAN EXPANDABLE FOLDER TREE                         */}
       {/* ================================================================ */}
-      <div className="flex-1 overflow-y-auto p-2 space-y-1">
+      <div data-tour="sidebar-tree" className="flex-1 overflow-y-auto p-2 space-y-1">
         <div className="px-2 py-1 text-[10px] font-ethno-mono uppercase tracking-wider text-[#6E665B] flex items-center gap-1.5">
           <Layers className="w-3 h-3" />
           {activeVault === 'personal' ? 'Koleksi Pribadi' : 'Koleksi Lobby Tim'}
@@ -342,7 +356,7 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
       {/* ================================================================ */}
       {/* ZOTERO-STYLE BOTTOM TAG SELECTOR                                 */}
       {/* ================================================================ */}
-      <div className="p-3 border-t border-[#DCD5C7] bg-[#F4F1EA]/80 max-h-40 overflow-y-auto">
+      <div data-tour="sidebar-tags" className="p-3 border-t border-[#DCD5C7] bg-[#F4F1EA]/80 max-h-40 overflow-y-auto">
         <div className="flex items-center justify-between mb-1.5">
           <span className="text-[10px] font-ethno-mono uppercase tracking-wider text-[#6E665B] flex items-center gap-1">
             <Tag className="w-3 h-3" />
@@ -389,23 +403,23 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
     </aside>
   );
 
-  return (
-    <>
-      {/* Desktop Fixed Left Pane */}
+  // Render only one sidebar instance at a time so hidden desktop nodes never
+  // shadow document.querySelector() for @reactour/tour on mobile.
+  if (isDesktop) {
+    return (
       <div className="hidden lg:flex h-[calc(100vh-53px)] sticky top-[53px]">
         {sidebarContent}
       </div>
+    );
+  }
 
-      {/* Mobile Slide-Over Drawer */}
-      {isMobileDrawerOpen && (
-        <div className="lg:hidden fixed inset-0 z-50 flex">
-          <div
-            className="fixed inset-0 bg-black/45"
-            onClick={onCloseMobileDrawer}
-          />
-          <div className="relative z-10 h-full">{sidebarContent}</div>
-        </div>
-      )}
-    </>
-  );
+  return isMobileDrawerOpen ? (
+    <div className="lg:hidden fixed inset-0 z-50 flex">
+      <div
+        className="fixed inset-0 bg-black/45"
+        onClick={onCloseMobileDrawer}
+      />
+      <div className="relative z-10 h-full">{sidebarContent}</div>
+    </div>
+  ) : null;
 };
