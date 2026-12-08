@@ -1,4 +1,8 @@
 import { db } from './localDb';
+import {
+  createHashedPasswordFields,
+  DEMO_LOCAL_PASSPHRASE,
+} from '../utils/localAuth';
 import type {
   FieldNote,
   MediaAttachment,
@@ -99,7 +103,6 @@ export const SEED_RESEARCHERS: ResearcherProfile[] = [
     id: 'res_bayu',
     full_name: 'Bayu Adji Ramadhan',
     email: 'bayu@fieldnotes.id',
-    password: 'password123',
     institution: 'Universitas Brawijaya',
     bio: 'Peneliti etnografi dengan fokus pada ekologi politik air, ekonomi moral pasar, dan ruang hidup domestik.',
     color_hex: '#2B5B84',
@@ -111,7 +114,6 @@ export const SEED_RESEARCHERS: ResearcherProfile[] = [
     id: 'res_andi',
     full_name: 'Andi Pratama',
     email: 'andi@fieldnotes.id',
-    password: 'password123',
     institution: 'Universitas Brawijaya',
     bio: 'Peneliti lapangan dengan ketertarikan pada mikropolitik infrastruktur komunal dan artefak material.',
     color_hex: '#2F6F4E',
@@ -123,7 +125,6 @@ export const SEED_RESEARCHERS: ResearcherProfile[] = [
     id: 'res_citra',
     full_name: 'Citra Dewi Larasati',
     email: 'citra@fieldnotes.id',
-    password: 'password123',
     institution: 'Universitas Brawijaya',
     bio: 'Fokus kajian pada antropologi sensorik, solastalgia, dan dimensi gender dalam krisis ekologis.',
     color_hex: '#C85A32',
@@ -132,6 +133,45 @@ export const SEED_RESEARCHERS: ResearcherProfile[] = [
     created_at: '2026-06-01T08:10:00.000Z',
   },
 ];
+
+async function buildHashedSeedResearchers(): Promise<ResearcherProfile[]> {
+  return Promise.all(
+    SEED_RESEARCHERS.map(async (r) => {
+      const hashed = await createHashedPasswordFields(DEMO_LOCAL_PASSPHRASE);
+      return {
+        ...r,
+        password_hash: hashed.password_hash,
+        password_salt: hashed.password_salt,
+      };
+    })
+  );
+}
+
+async function migrateLegacyPlaintextAccounts(): Promise<void> {
+  const allResearchers = await db.researchers.toArray();
+  const seedIds = new Set(SEED_RESEARCHERS.map((r) => r.id));
+
+  for (const r of allResearchers) {
+    if (!r.password_hash || !r.password_salt) {
+      // Migrate legacy demo accounts off insecure plaintext password123 to DEMO_LOCAL_PASSPHRASE
+      const secretToHash =
+        r.password && !(seedIds.has(r.id) && r.password === 'password123')
+          ? r.password
+          : DEMO_LOCAL_PASSPHRASE;
+      const hashed = await createHashedPasswordFields(secretToHash);
+      const { password: _removed, ...rest } = r;
+      await db.researchers.put({
+        ...rest,
+        password_hash: hashed.password_hash,
+        password_salt: hashed.password_salt,
+      });
+    } else if (r.password) {
+      // Strip any lingering plaintext password field once hash exists
+      const { password: _removed, ...rest } = r;
+      await db.researchers.put(rest);
+    }
+  }
+}
 
 export async function ensureSeedData(forceReset = false): Promise<void> {
   if (forceReset) {
@@ -150,13 +190,19 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
   } else {
     const existingCount = await db.projects.count();
     if (existingCount > 0) {
-      // Ensure existing seeded profiles have password & folder colors patched
+      // Ensure seeded profiles exist and migrate any legacy plaintext accounts to PBKDF2 hashes
       for (const r of SEED_RESEARCHERS) {
         const current = await db.researchers.get(r.id);
-        if (!current || !current.password) {
-          await db.researchers.put(r);
+        if (!current) {
+          const hashed = await createHashedPasswordFields(DEMO_LOCAL_PASSPHRASE);
+          await db.researchers.put({
+            ...r,
+            password_hash: hashed.password_hash,
+            password_salt: hashed.password_salt,
+          });
         }
       }
+      await migrateLegacyPlaintextAccounts();
       // Patch legacy buzzing demo WAV attachment if present
       const existingDemoAudio = await db.attachments.get('att_krgk_audio');
       if (existingDemoAudio) {
@@ -345,7 +391,7 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
         researcher_positionality:
           'Sebagai mahasiswa laki-laki dari kampus kota, awalnya saya hanya fokus pada angka pengeluaran Rp 80.000 sebelum menyadari dimensi rasa bersalah domestik.',
       },
-      sync_status: 'synced',
+      sync_status: 'local_only',
       created_at: '2026-06-08T10:15:00.000Z',
       updated_at: '2026-06-08T11:00:00.000Z',
     },
@@ -375,7 +421,7 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
         researcher_positionality:
           'Kedekatan saya sebagai peneliti perempuan membantu informan lebih terbuka menceritakan rasa malu soal kebersihan tubuh dan kamar mandi.',
       },
-      sync_status: 'synced',
+      sync_status: 'local_only',
       created_at: '2026-06-08T11:10:00.000Z',
       updated_at: '2026-06-08T11:45:00.000Z',
     },
@@ -405,7 +451,7 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
         researcher_positionality:
           'Saya cenderung mencari konflik terbuka, sehingga harus hati-hati agar tidak mengabaikan mekanisme redam-konflik lokal yang tetap bekerja.',
       },
-      sync_status: 'synced',
+      sync_status: 'local_only',
       created_at: '2026-06-08T16:00:00.000Z',
       updated_at: '2026-06-08T16:40:00.000Z',
     },
@@ -427,7 +473,7 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
       interpretation_text: `Kasus Ibu E. memperlihatkan kegagalan solusi teknis skala rumah tangga (gali sumur lebih dalam) menghadapi krisis ekologis skala lanskap. Biaya menggali sumur 2–4 meter yang hanya bertahan 2 minggu adalah kerugian finansial berlapis bagi warga.\n\nSelain itu, jarak 30 langkah dengan beban ember terus-menerus menyoroti dimensi kelelahan tubuh lansia/perempuan ("saya juga capek harus angkat sendiri").`,
       followup_text: `- Cek berapa biaya tukang gali sumur 4 meter yang sudah dikeluarkan keluarga Ibu E..`,
       tags: ['sumur-kering', 'beban-tubuh', 'informan-e02', 'kegagalan-adaptasi', 'jarak-tandon'],
-      sync_status: 'synced',
+      sync_status: 'local_only',
       created_at: '2026-06-09T10:00:00.000Z',
       updated_at: '2026-06-09T10:30:00.000Z',
     },
@@ -449,7 +495,7 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
       interpretation_text: `Konsep "Solastalgia" dari Glenn Albrecht (2007) — yakni rasa duka atau keterasingan psikologis ketika lingkungan rumah sendiri berubah menjadi rusak/gersang tanpa kita berpindah tempat — tampak sangat nyata di sini.\n\nKekeringan bukan sekadar defisit liter air, melainkan kematian estetika pekarangan (tanaman kesayangan yang layu) dan perubahan atmosfer sensorik (Tim Ingold, 2010): debu yang menempel di lantai dan kulit karena tak ada air pel, serta hilangnya ketenangan suara air sumur di malam hari yang berganti dengan kecemasan kolektif mencari air.`,
       followup_text: `- Ambil foto detail pot tanaman yang disiram air cucian beras sebagai bukti visual di laporan.`,
       tags: ['solastalgia', 'glenn-albrecht', 'tim-ingold', 'lanskap-sensorik', 'pekarangan'],
-      sync_status: 'synced',
+      sync_status: 'local_only',
       created_at: '2026-06-09T14:00:00.000Z',
       updated_at: '2026-06-09T14:20:00.000Z',
     },
@@ -471,7 +517,7 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
       interpretation_text: `Pemetaan jarak mikro (15 langkah vs 30 langkah) dan ukuran wadah (ember 3 kg vs jeriken 25 liter) memperlihatkan ketimpangan akses fisik terhadap infrastruktur komunal. Artefak jeriken besar adalah strategi adaptasi sebagian warga yang secara tak sengaja mengurangi jatah warga lansia yang hanya sanggup mengangkat ember kecil.`,
       followup_text: `- Verifikasi hasil transkripsi AI pada lampiran rekaman suara di bawah.`,
       tags: ['sketsa-spasial', 'artefak-tandon', 'jeriken', 'voice-note'],
-      sync_status: 'synced',
+      sync_status: 'local_only',
       created_at: '2026-06-10T09:15:00.000Z',
       updated_at: '2026-06-10T09:30:00.000Z',
     },
@@ -494,7 +540,7 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
       interpretation_text: `Kepercayaan (trust) di pasar tradisional tidak dibangun melalui presisi desimal algoritmik, melainkan melalui performativitas visual dan auditori ("bunyi klontang" saat bandul timbangan berat sebelah ke arah pembeli).\n\nTimbangan digital menghapus ruang negosiasi moral "imbuh/lebih sedikit" yang selama puluhan tahun menjadi pengikat langganan antara pedagang dan ibu-ibu pembeli.`,
       followup_text: `- Tanyakan ke pembeli langganan Pak P. bagaimana persepsi mereka terhadap timbangan digital.`,
       tags: ['ekonomi-moral', 'timbangan-bebek', 'kepercayaan', 'informan-p01', 'sembako'],
-      sync_status: 'synced',
+      sync_status: 'local_only',
       created_at: '2026-05-18T08:30:00.000Z',
       updated_at: '2026-05-18T09:00:00.000Z',
     },
@@ -516,7 +562,7 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
       interpretation_text: `Sistem "nyaur" menciptakan ketergantungan timbal-balik yang mengikat: pedagang kecil mendapat modal barang tanpa bunga harian, namun mereka tidak bisa pindah ke tengkulak lain meskipun harga sedang selisih Rp 500/kg karena terikat utang barang hari sebelumnya.`,
       followup_text: `- Bandingkan dengan catatan Bayu soal kepercayaan performatif di kios beras.`,
       tags: ['nyaur', 'utang-kepercayaan', 'tengkulak', 'los-sayur', 'ekonomi-moral'],
-      sync_status: 'synced',
+      sync_status: 'local_only',
       created_at: '2026-05-19T06:15:00.000Z',
       updated_at: '2026-05-19T06:45:00.000Z',
     },
@@ -748,11 +794,13 @@ export async function ensureSeedData(forceReset = false): Promise<void> {
     },
   ];
 
+  const hashedResearchers = await buildHashedSeedResearchers();
+
   await db.transaction(
     'rw',
     [db.researchers, db.projects, db.notes, db.attachments, db.themes, db.links],
     async () => {
-      await db.researchers.bulkPut(SEED_RESEARCHERS);
+      await db.researchers.bulkPut(hashedResearchers);
       await db.projects.bulkPut(projects);
       await db.notes.bulkPut(notes);
       await db.attachments.bulkPut(attachments);

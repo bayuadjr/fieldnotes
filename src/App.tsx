@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
   BookOpen,
   FolderPlus,
@@ -19,6 +19,8 @@ import {
   Folder,
   Sparkles,
   Menu,
+  AlertTriangle,
+  RotateCcw,
 } from 'lucide-react';
 import type {
   FieldNote,
@@ -29,11 +31,17 @@ import type {
   ThemeSuggestion,
 } from './types/fieldnotes';
 import {
+  clearAllEmergencyDrafts,
+  clearEmergencyDraft,
   cloneTeamProjectToPersonal,
   db,
   notifyWorkspaceChange,
   onWorkspaceChange,
 } from './db/localDb';
+import {
+  clearExternalAiConsent,
+  clearGeminiKey,
+} from './services/aiService';
 import { ensureSeedData } from './db/seedData';
 import {
   exportProjectToCsv,
@@ -62,11 +70,26 @@ import {
   FieldnotesTourProvider,
   TourLauncherAndAutoStart,
 } from './components/FieldnotesTour';
+import {
+  buildRoutePath,
+  parseRoutePath,
+  type WorkspaceTab,
+} from './utils/urlRouting';
 
 const ACTIVE_USER_STORAGE = 'fieldnotes_active_researcher_id';
+const DB_INIT_TIMEOUT_MS = 10000;
 
 export const App: React.FC = () => {
+  const initialRoute = useMemo(
+    () =>
+      parseRoutePath(
+        typeof window !== 'undefined' ? window.location.pathname : '/'
+      ),
+    []
+  );
+
   const [isLoading, setIsLoading] = useState(true);
+  const [initError, setInitError] = useState<string | null>(null);
   const [researchers, setResearchers] = useState<ResearcherProfile[]>([]);
   const [currentUser, setCurrentUser] = useState<ResearcherProfile | null>(null);
 
@@ -76,8 +99,8 @@ export const App: React.FC = () => {
   const [allThemes, setAllThemes] = useState<ThemeSuggestion[]>([]);
   const [allLinks, setAllLinks] = useState<NoteLink[]>([]);
 
-  // Obsidian-style Separate Vault State ('personal' | 'team')
-  const [activeVault, setActiveVault] = useState<ActiveVaultType>('team');
+  // Obsidian-style Separate Vault State ('personal' | 'team'), initialized from URL (FN-10)
+  const [activeVault, setActiveVault] = useState<ActiveVaultType>(initialRoute.vault);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined'
@@ -93,14 +116,22 @@ export const App: React.FC = () => {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  // Navigation state
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
-  const [showPersonalGraph, setShowPersonalGraph] = useState(false);
-  const [activeTab, setActiveTab] = useState<'notes' | 'graph' | 'ai' | 'digest'>(
-    'notes'
+  // Navigation state synchronized with browser History API (FN-10)
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(
+    initialRoute.projectId
   );
-  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
-  const [mobileNotesView, setMobileNotesView] = useState<'list' | 'editor'>('list');
+  const [showPersonalGraph, setShowPersonalGraph] = useState(
+    initialRoute.showPersonalGraph
+  );
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialRoute.tab);
+  const [activeNoteId, setActiveNoteId] = useState<string | null>(
+    initialRoute.noteId
+  );
+  const [mobileNotesView, setMobileNotesView] = useState<'list' | 'editor'>(
+    initialRoute.noteId ? 'editor' : 'list'
+  );
+  const isApplyingPopStateRef = useRef(false);
+  const hasSyncedInitialUrlRef = useRef(false);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -148,23 +179,126 @@ export const App: React.FC = () => {
     const savedUserId = localStorage.getItem(ACTIVE_USER_STORAGE);
     if (savedUserId) {
       const found = resList.find((r) => r.id === savedUserId);
-      if (found) setCurrentUser(found);
+      if (found) {
+        setCurrentUser(found);
+      } else {
+        // Session ID in localStorage does not match any IndexedDB researcher: clear invalid session
+        localStorage.removeItem(ACTIVE_USER_STORAGE);
+        setCurrentUser(null);
+      }
+    } else {
+      setCurrentUser(null);
     }
   }, []);
 
-  useEffect(() => {
-    (async () => {
-      await ensureSeedData(false);
-      await loadAllFromDb();
+  const initApp = useCallback(async () => {
+    setIsLoading(true);
+    setInitError(null);
+    let timeoutId: number | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = window.setTimeout(() => {
+          reject(
+            new Error(
+              'Inisialisasi penyimpanan lokal (IndexedDB) melebihi batas waktu. Pastikan browser tidak memblokir penyimpanan situs (misalnya mode Private/Incognito yang ketat).'
+            )
+          );
+        }, DB_INIT_TIMEOUT_MS);
+      });
+
+      await Promise.race([
+        (async () => {
+          await ensureSeedData(false);
+          await loadAllFromDb();
+        })(),
+        timeoutPromise,
+      ]);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal membuka basis data lokal IndexedDB di browser ini.';
+      setInitError(msg);
+    } finally {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
       setIsLoading(false);
-    })();
+    }
   }, [loadAllFromDb]);
 
   useEffect(() => {
+    void initApp();
+  }, [initApp]);
+
+  useEffect(() => {
     return onWorkspaceChange(() => {
-      loadAllFromDb();
+      void loadAllFromDb().catch(() => {});
     });
   }, [loadAllFromDb]);
+
+  // Listen to browser Back/Forward (popstate) and update navigation state (FN-10)
+  useEffect(() => {
+    const handlePopState = () => {
+      const parsed = parseRoutePath(window.location.pathname);
+      isApplyingPopStateRef.current = true;
+      setActiveVault(parsed.vault);
+      setActiveProjectId(parsed.projectId);
+      setShowPersonalGraph(parsed.showPersonalGraph);
+      setActiveTab(parsed.tab);
+      setActiveNoteId(parsed.noteId);
+      setMobileNotesView(parsed.noteId ? 'editor' : 'list');
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Push / replace URL whenever navigation state changes after startup (FN-10)
+  useEffect(() => {
+    if (isLoading || !currentUser) return;
+    if (isApplyingPopStateRef.current) {
+      isApplyingPopStateRef.current = false;
+      return;
+    }
+
+    const nextPath = buildRoutePath({
+      vault: activeVault,
+      projectId: activeProjectId,
+      tab: activeTab,
+      noteId: activeTab === 'notes' ? activeNoteId : null,
+      showPersonalGraph,
+    });
+
+    if (window.location.pathname !== nextPath) {
+      if (!hasSyncedInitialUrlRef.current) {
+        window.history.replaceState(null, '', nextPath);
+      } else {
+        window.history.pushState(null, '', nextPath);
+      }
+    }
+    hasSyncedInitialUrlRef.current = true;
+  }, [
+    isLoading,
+    currentUser,
+    activeVault,
+    activeProjectId,
+    activeTab,
+    activeNoteId,
+    showPersonalGraph,
+  ]);
+
+  // Close App modals with Escape key (FN-09 / FN-14)
+  useEffect(() => {
+    if (!showCreateModal && !showJoinModal) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (showCreateModal) setShowCreateModal(null);
+        if (showJoinModal) setShowJoinModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showCreateModal, showJoinModal]);
 
   const handleAuthenticate = (profile: ResearcherProfile) => {
     localStorage.setItem(ACTIVE_USER_STORAGE, profile.id);
@@ -174,8 +308,11 @@ export const App: React.FC = () => {
 
   const handleLogout = () => {
     localStorage.removeItem(ACTIVE_USER_STORAGE);
+    clearGeminiKey();
+    clearExternalAiConsent();
     setCurrentUser(null);
     setActiveProjectId(null);
+    setActiveNoteId(null);
     setShowSettingsModal(false);
   };
 
@@ -218,11 +355,16 @@ export const App: React.FC = () => {
       if (selectedTagFilter && !n.tags.includes(selectedTagFilter)) return false;
       if (!searchQuery.trim()) return true;
       const q = searchQuery.toLowerCase();
+      const searchableInformant = n.is_anonymized
+        ? n.informant_code || ''
+        : n.informant_name || '';
       return (
         n.title.toLowerCase().includes(q) ||
         n.observation_text.toLowerCase().includes(q) ||
+        n.interpretation_text.toLowerCase().includes(q) ||
+        n.followup_text.toLowerCase().includes(q) ||
         (n.footnotes_theory || '').toLowerCase().includes(q) ||
-        n.informant_name.toLowerCase().includes(q) ||
+        searchableInformant.toLowerCase().includes(q) ||
         n.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
@@ -442,7 +584,7 @@ export const App: React.FC = () => {
       cells: [{ id: `cell_text_${Date.now()}`, type: 'text', content: '' }],
       footnotes_theory: '',
       tags: [],
-      sync_status: activeProject.is_team_lobby ? 'synced' : 'local_only',
+      sync_status: 'local_only',
       created_at: now,
       updated_at: now,
     };
@@ -471,6 +613,8 @@ export const App: React.FC = () => {
           .delete();
       }
     );
+    clearEmergencyDraft(noteId);
+    notifyWorkspaceChange('NOTE_DELETED', activeProjectId || undefined);
     await loadAllFromDb();
     setMobileNotesView('list');
   };
@@ -579,6 +723,53 @@ export const App: React.FC = () => {
     );
   }
 
+  if (initError) {
+    return (
+      <div
+        role="alert"
+        className="min-h-screen bg-[#F4F1EA] text-[#221F1B] flex items-center justify-center p-6"
+      >
+        <div className="max-w-md w-full bg-[#FAF8F3] border border-[#221F1B] rounded-lg p-6 shadow-md space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-full bg-[#F9E3E3] text-[#B83A3A] flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-ethno-serif font-semibold text-[#221F1B]">
+                Penyimpanan Lokal Tidak Dapat Diakses
+              </h1>
+              <p className="text-xs text-[#6E665B] mt-1 leading-relaxed">
+                Fieldnotes menyimpan seluruh catatan lapangan secara lokal di IndexedDB browser Anda.
+              </p>
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded bg-[#F4F1EA] border border-[#DCD5C7] text-xs text-[#3D3831]">
+            {initError}
+          </div>
+
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => void initApp()}
+              className="px-3.5 py-2 rounded border border-[#DCD5C7] text-xs font-medium text-[#3D3831] hover:bg-[#EAE5D9] cursor-pointer"
+            >
+              Coba Lagi
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 rounded bg-[#221F1B] text-[#FAF8F3] hover:bg-[#3D3831] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Muat Ulang
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!currentUser) {
     return (
       <AuthGate
@@ -673,6 +864,7 @@ export const App: React.FC = () => {
               onClick={handleLogout}
               className="p-1.5 rounded bg-[#F4F1EA] border border-[#DCD5C7] hover:bg-[#F9E3E3] hover:text-[#B83A3A] text-[#6E665B] transition cursor-pointer"
               title="Keluar"
+              aria-label="Keluar dari akun"
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -681,12 +873,16 @@ export const App: React.FC = () => {
       </header>
 
       {toastMessage && (
-        <div className="bg-[#221F1B] text-[#FAF8F3] px-4 py-2 text-xs font-medium text-center flex items-center justify-center gap-2">
+        <div
+          role="status"
+          aria-live="polite"
+          className="bg-[#221F1B] text-[#FAF8F3] px-4 py-2 text-xs font-medium text-center flex items-center justify-center gap-2"
+        >
           <span>{toastMessage}</span>
           <button
             type="button"
             onClick={() => setToastMessage(null)}
-            className="underline ml-2 text-[#DCD5C7]"
+            className="underline ml-2 text-[#DCD5C7] cursor-pointer"
           >
             Tutup
           </button>
@@ -810,7 +1006,7 @@ export const App: React.FC = () => {
                               setJoinError(null);
                               setShowJoinModal(true);
                             }}
-                            className="px-3 py-1.5 rounded bg-[#C85A32] text-[#FAF8F3] hover:bg-[#B04B25] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                            className="px-3 py-1.5 rounded bg-[#A8431F] text-[#FAF8F3] hover:bg-[#8F3718] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                           >
                             <KeyRound className="w-3.5 h-3.5" />
                             Gabung Kode
@@ -843,20 +1039,21 @@ export const App: React.FC = () => {
                           (l) => l.project_id === proj.id && l.status !== 'rejected'
                         );
                         return (
-                          <div
+                          <button
                             key={proj.id}
+                            type="button"
                             onClick={() => {
                               setActiveProjectId(proj.id);
                               setActiveTab('notes');
                               setActiveNoteId(pNotes[0]?.id || null);
                               setMobileNotesView('list');
                             }}
-                            className="bg-[#FAF8F3] border border-[#DCD5C7] hover:border-[#221F1B] rounded-lg p-4 sm:p-5 transition cursor-pointer flex flex-col justify-between gap-4 group"
+                            className="w-full text-left bg-[#FAF8F3] border border-[#DCD5C7] hover:border-[#221F1B] rounded-lg p-4 sm:p-5 transition cursor-pointer flex flex-col justify-between gap-4 group"
                           >
-                            <div className="space-y-1.5">
+                            <div className="space-y-1.5 w-full">
                               <div className="flex items-center justify-between gap-2">
                                 {proj.is_team_lobby ? (
-                                  <span className="px-2 py-0.5 rounded bg-[#F5E3DC] text-[#C85A32] text-[11px] font-ethno-mono font-semibold">
+                                  <span className="px-2 py-0.5 rounded bg-[#F5E3DC] text-[#A8431F] text-[11px] font-ethno-mono font-semibold">
                                     Kode: {proj.lobby_code}
                                   </span>
                                 ) : proj.is_personal_archive_from_team ? (
@@ -873,9 +1070,9 @@ export const App: React.FC = () => {
                                 </span>
                               </div>
 
-                              <h3 className="text-base font-ethno-serif font-semibold text-[#221F1B] group-hover:text-[#C85A32] transition">
+                              <h2 className="text-base font-ethno-serif font-semibold text-[#221F1B] group-hover:text-[#A8431F] transition">
                                 {proj.title}
-                              </h3>
+                              </h2>
                               <div className="text-xs font-ethno-mono text-[#6E665B]">
                                 {proj.location}
                               </div>
@@ -886,7 +1083,7 @@ export const App: React.FC = () => {
                               )}
                             </div>
 
-                            <div className="pt-2.5 border-t border-[#DCD5C7] flex items-center justify-between">
+                            <div className="pt-2.5 border-t border-[#DCD5C7] w-full flex items-center justify-between">
                               {proj.is_team_lobby ? (
                                 <div className="flex -space-x-1.5">
                                   {proj.members.map((m) => (
@@ -918,7 +1115,7 @@ export const App: React.FC = () => {
                                 <span>{pLinks.length} tautan</span>
                               </div>
                             </div>
-                          </div>
+                          </button>
                         );
                       })}
                     </div>
@@ -1133,7 +1330,7 @@ export const App: React.FC = () => {
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
                         placeholder="Cari..."
-                        className="w-full pl-8 pr-3 py-1.5 rounded bg-[#F4F1EA] border border-[#DCD5C7] text-xs text-[#221F1B] focus:outline-none focus:border-[#221F1B]"
+                        className="w-full pl-8 pr-3 py-1.5 rounded bg-[#F4F1EA] border border-[#DCD5C7] text-xs text-[#221F1B] focus:border-[#221F1B] focus:ring-2 focus:ring-[#221F1B]/25"
                       />
                     </div>
 
@@ -1232,6 +1429,7 @@ export const App: React.FC = () => {
                   >
                     {activeNote ? (
                       <FieldnoteEditor
+                        key={activeNote.id}
                         note={activeNote}
                         attachments={allAttachments.filter(
                           (a) => a.note_id === activeNote.id
@@ -1244,6 +1442,14 @@ export const App: React.FC = () => {
                         onNavigateToRelatedNote={(noteId) => {
                           const target = allNotes.find((n) => n.id === noteId);
                           if (target) {
+                            const targetProj = projects.find(
+                              (p) => p.id === target.project_id
+                            );
+                            if (targetProj) {
+                              setActiveVault(
+                                targetProj.is_team_lobby ? 'team' : 'personal'
+                              );
+                            }
                             setActiveProjectId(target.project_id);
                             setActiveNoteId(target.id);
                             setMobileNotesView('editor');
@@ -1266,9 +1472,21 @@ export const App: React.FC = () => {
                   project={activeProject}
                   projectNotes={projectNotes}
                   allUserNotes={allNotes.filter((n) => n.author_id === currentUser.id)}
-                  links={allLinks.filter((l) => l.project_id === activeProject.id)}
+                  links={allLinks}
                   currentUser={currentUser}
                   onSelectNoteToRead={(noteId) => {
+                    const target = allNotes.find((n) => n.id === noteId);
+                    if (target) {
+                      const targetProj = projects.find(
+                        (p) => p.id === target.project_id
+                      );
+                      if (targetProj) {
+                        setActiveVault(
+                          targetProj.is_team_lobby ? 'team' : 'personal'
+                        );
+                      }
+                      setActiveProjectId(target.project_id);
+                    }
                     setActiveNoteId(noteId);
                     setActiveTab('notes');
                     setMobileNotesView('editor');
@@ -1344,7 +1562,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleCreateNewNote}
-                    className="py-2 rounded bg-[#C85A32] text-[#FAF8F3] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold"
+                    className="py-2 rounded bg-[#A8431F] text-[#FAF8F3] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold"
                   >
                     <Plus className="w-4 h-4" />
                     <span>+ Baru</span>
@@ -1358,18 +1576,38 @@ export const App: React.FC = () => {
 
       {/* MODAL 1: CREATE FOLDER / LOBBY */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="create-folder-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowCreateModal(null);
+          }}
+        >
           <div className="bg-[#FAF8F3] border-t sm:border border-[#221F1B] rounded-t-xl sm:rounded-lg max-w-md w-full p-5 sm:p-6 pb-safe shadow-xl">
-            <h3 className="text-base sm:text-lg font-ethno-serif font-semibold text-[#221F1B] mb-3">
-              {showCreateModal === 'team' ? 'Buat Lobby Tim' : 'Buat Folder Pribadi'}
+            <h3
+              id="create-folder-modal-title"
+              className="text-base sm:text-lg font-ethno-serif font-semibold text-[#221F1B] mb-2"
+            >
+              {showCreateModal === 'team' ? 'Buat Lobby Tim (Lokal Browser)' : 'Buat Folder Pribadi'}
             </h3>
+            {showCreateModal === 'team' && (
+              <p className="text-[11px] text-[#6E665B] mb-3 leading-relaxed">
+                Mode prototipe lokal: kode lobby ini hanya berlaku di profil browser ini (mendukung sinkronisasi antar-tab via BroadcastChannel, belum sinkronisasi cloud antar-perangkat).
+              </p>
+            )}
 
             <form onSubmit={handleCreateProject} className="space-y-3.5 text-xs">
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="new-proj-title"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Nama Folder
                 </label>
                 <input
+                  id="new-proj-title"
                   type="text"
                   required
                   value={newProjTitle}
@@ -1380,10 +1618,14 @@ export const App: React.FC = () => {
               </div>
 
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="new-proj-location"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Lokasi
                 </label>
                 <input
+                  id="new-proj-location"
                   type="text"
                   required
                   value={newProjLocation}
@@ -1394,10 +1636,14 @@ export const App: React.FC = () => {
               </div>
 
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="new-proj-desc"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Deskripsi
                 </label>
                 <textarea
+                  id="new-proj-desc"
                   rows={2}
                   value={newProjDesc}
                   onChange={(e) => setNewProjDesc(e.target.value)}
@@ -1410,7 +1656,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowCreateModal(null)}
-                  className="px-3.5 py-2 rounded border border-[#DCD5C7] text-[#3D3831]"
+                  className="px-3.5 py-2 rounded border border-[#DCD5C7] text-[#3D3831] cursor-pointer"
                 >
                   Batal
                 </button>
@@ -1428,18 +1674,36 @@ export const App: React.FC = () => {
 
       {/* MODAL 2: JOIN LOBBY VIA CODE */}
       {showJoinModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="join-lobby-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowJoinModal(false);
+          }}
+        >
           <div className="bg-[#FAF8F3] border-t sm:border border-[#221F1B] rounded-t-xl sm:rounded-lg max-w-md w-full p-5 sm:p-6 pb-safe shadow-xl">
-            <h3 className="text-base sm:text-lg font-ethno-serif font-semibold text-[#221F1B] mb-3">
+            <h3
+              id="join-lobby-modal-title"
+              className="text-base sm:text-lg font-ethno-serif font-semibold text-[#221F1B] mb-2"
+            >
               Gabung Lobby via Kode
             </h3>
+            <p className="text-[11px] text-[#6E665B] mb-3 leading-relaxed">
+              Masukkan kode lobby yang tersimpan di browser ini (contoh demo: <span className="font-ethno-mono font-semibold text-[#221F1B]">KRGK-26</span> atau <span className="font-ethno-mono font-semibold text-[#221F1B]">PASR-09</span>).
+            </p>
 
             <form onSubmit={handleJoinLobbyByCode} className="space-y-3.5 text-xs">
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="join-lobby-code"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Kode Lobby
                 </label>
                 <input
+                  id="join-lobby-code"
                   type="text"
                   required
                   value={joinCodeInput}
@@ -1450,7 +1714,7 @@ export const App: React.FC = () => {
               </div>
 
               {joinError && (
-                <div className="p-2.5 rounded bg-[#F9E3E3] text-[#B83A3A] text-xs">
+                <div role="alert" className="p-2.5 rounded bg-[#F9E3E3] text-[#B83A3A] text-xs">
                   {joinError}
                 </div>
               )}
@@ -1459,13 +1723,13 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowJoinModal(false)}
-                  className="px-3.5 py-2 rounded border border-[#DCD5C7] text-[#3D3831]"
+                  className="px-3.5 py-2 rounded border border-[#DCD5C7] text-[#3D3831] cursor-pointer"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded bg-[#C85A32] text-[#FAF8F3] font-semibold cursor-pointer"
+                  className="px-4 py-2 rounded bg-[#A8431F] hover:bg-[#8F3718] text-[#FAF8F3] font-semibold cursor-pointer"
                 >
                   Gabung
                 </button>
@@ -1484,12 +1748,20 @@ export const App: React.FC = () => {
             setCurrentUser(updated);
             await loadAllFromDb();
           }}
+          onDataRestored={async () => {
+            await loadAllFromDb();
+            showToast('Cadangan JSON berhasil dipulihkan.');
+          }}
           onResetDemoData={async () => {
+            clearAllEmergencyDrafts();
+            clearGeminiKey();
+            clearExternalAiConsent();
             await ensureSeedData(true);
             await loadAllFromDb();
             setActiveProjectId(null);
+            setActiveNoteId(null);
             setShowSettingsModal(false);
-            showToast('Data awal dipulihkan.');
+            showToast('Data awal dipulihkan & kunci sesi dibersihkan.');
           }}
           onLogout={handleLogout}
         />

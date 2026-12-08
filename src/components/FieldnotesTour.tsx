@@ -106,9 +106,9 @@ export function buildFieldnotesTourSteps(
             Selamat Datang di Fieldnotes
           </div>
           <p className="text-[#3D3831]">
-            Ruang kerja catatan lapangan etnografi yang berjalan{' '}
-            <span className="font-semibold">offline-first</span> di browser
-            (IndexedDB). Semua catatan tetap tersimpan lokal meski tanpa koneksi.
+            Prototipe ruang kerja catatan lapangan etnografi yang menyimpan data{' '}
+            <span className="font-semibold">secara lokal di browser</span>{' '}
+            (IndexedDB). Setelah halaman termuat, pencatatan tetap berjalan tanpa koneksi (bukan PWA / belum sinkronisasi cloud).
           </p>
         </div>
       ),
@@ -266,8 +266,8 @@ export function buildFieldnotesTourSteps(
             AI & Pustaka
           </div>
           <p className="text-[#3D3831]">
-            Buat <span className="font-semibold">Abstrak Folder</span> otomatis dari
-            kumpulan catatan, lalu cari referensi ilmiah via OpenAlex & Google Scholar
+            Buat <span className="font-semibold">Draf Abstrak Folder</span> dari
+            kumpulan catatan (dengan persetujuan eksplisit untuk AI eksternal), lalu cari referensi ilmiah via OpenAlex API
             lengkap dengan ekspor <span className="font-ethno-mono">.bib</span>.
           </p>
         </div>

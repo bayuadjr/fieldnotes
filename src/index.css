@@ -12,13 +12,13 @@
   --color-dot: #D5CEC0;
   --color-scroll: #CFC7B8;
   --color-scroll-hover: #B5AC9B;
-  --color-accent: #C85A32;
+  --color-accent: #A8431F;
   --color-accent-soft: #F5E3DC;
   --color-green: #2F6F4E;
   --color-green-soft: #E1EFE7;
   --color-cobalt: #2B5B84;
   --color-cobalt-soft: #E2ECF5;
-  --color-amber: #A66E1E;
+  --color-amber: #8C5A14;
   --color-amber-soft: #F7ECDA;
   --color-fault: #B83A3A;
   --color-fault-soft: #F9E3E3;
@@ -30,6 +30,12 @@
 
 * {
   box-sizing: border-box;
+}
+
+/* Global keyboard focus indicator (WCAG 2.4.7 AA) */
+:focus-visible {
+  outline: 2px solid #221F1B;
+  outline-offset: 2px;
 }
 
 html,

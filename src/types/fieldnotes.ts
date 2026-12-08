@@ -23,7 +23,9 @@ export interface ResearcherProfile {
   id: string;
   full_name: string;
   email: string;
-  password?: string; // Stored for local-first authentication & change-password flow
+  password?: string; // Legacy plaintext field migrated to password_hash + password_salt
+  password_hash?: string; // PBKDF2-SHA256 hex digest for local browser access gate
+  password_salt?: string; // Per-user random salt (hex)
   institution: string;
   bio?: string;
   color_hex: string;
@@ -82,6 +84,10 @@ export interface NoteCell {
   audio_file_name?: string;
   audio_mime_type?: string;
   audio_duration_seconds?: number;
+  // Separate ASR transcript fields (never auto-quoted into researcher notes)
+  asr_raw_transcript?: string;
+  asr_edited_transcript?: string;
+  asr_transcript_status?: 'raw_asr' | 'edited_transcript';
   // Specific to 'ruang' (Spatial / Image + Context + Explanation) cell:
   image_data_url?: string;
   image_file_name?: string;
@@ -111,6 +117,8 @@ export interface FolderSummaryResult {
   folder_title: string;
   generated_at: string;
   used_live_api: boolean;
+  is_extractive_fallback?: boolean;
+  error_message?: string;
   executive_synthesis: string;
   keywords?: string[];
   dominant_themes: string[];
@@ -202,6 +210,7 @@ export interface NoteLink {
 export interface EmergencyDraftBuffer {
   note_id: string;
   project_id: string;
+  note_type?: NoteType;
   title: string;
   observation_text: string;
   interpretation_text: string;
@@ -209,6 +218,7 @@ export interface EmergencyDraftBuffer {
   cells?: NoteCell[];
   footnotes_theory?: string;
   informant_name: string;
+  is_anonymized?: boolean;
   location_detail: string;
   observed_at: string;
   tags: string[];

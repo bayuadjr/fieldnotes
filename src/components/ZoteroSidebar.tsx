@@ -72,6 +72,17 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
+  useEffect(() => {
+    if (!isMobileDrawerOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onCloseMobileDrawer();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isMobileDrawerOpen, onCloseMobileDrawer]);
+
   const visibleProjects =
     activeVault === 'personal' ? personalProjects : teamProjects;
 
@@ -109,6 +120,8 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
           <button
             type="button"
             data-tour="vault-switcher"
+            aria-expanded={vaultMenuOpen}
+            aria-haspopup="menu"
             onClick={() => setVaultMenuOpen((o) => !o)}
             className="flex-1 px-2.5 py-2 rounded-md bg-[#FAF8F3] border border-[#221F1B] hover:bg-white text-left flex items-center justify-between gap-2 cursor-pointer transition"
           >
@@ -116,7 +129,7 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
               {activeVault === 'personal' ? (
                 <Lock className="w-3.5 h-3.5 text-[#2B5B84] shrink-0" />
               ) : (
-                <Users className="w-3.5 h-3.5 text-[#C85A32] shrink-0" />
+                <Users className="w-3.5 h-3.5 text-[#A8431F] shrink-0" />
               )}
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-[#221F1B] truncate">
@@ -245,7 +258,7 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
                 onOpenJoinLobby();
                 onCloseMobileDrawer();
               }}
-              className="px-2.5 py-1.5 rounded bg-[#C85A32] text-[#FAF8F3] hover:bg-[#B04B25] text-xs font-medium flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 rounded bg-[#A8431F] text-[#FAF8F3] hover:bg-[#8F3718] text-xs font-medium flex items-center gap-1 cursor-pointer"
             >
               <KeyRound className="w-3.5 h-3.5" />
               Kode
@@ -278,47 +291,55 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
             return (
               <div key={proj.id} className="space-y-0.5">
                 <div
-                  onClick={() => {
-                    onSelectProject(proj.id);
-                    setExpandedFolderIds((prev) => ({ ...prev, [proj.id]: true }));
-                    onCloseMobileDrawer();
-                  }}
-                  className={`w-full px-2 py-1.5 rounded-md text-xs flex items-center justify-between gap-1.5 cursor-pointer transition ${
+                  className={`w-full px-1.5 py-1 rounded-md text-xs flex items-center justify-between gap-1 transition ${
                     isActiveProj
                       ? 'bg-[#EAE5D9] text-[#221F1B] font-semibold'
                       : 'text-[#3D3831] hover:bg-[#F4F1EA]'
                   }`}
                 >
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <button
-                      type="button"
-                      onClick={(e) => toggleExpandFolder(proj.id, e)}
-                      className="p-0.5 rounded hover:bg-[#DCD5C7]/60 text-[#6E665B] shrink-0"
-                    >
-                      {isExpanded ? (
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      ) : (
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                    <Folder
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        proj.is_team_lobby ? 'text-[#C85A32]' : 'text-[#2B5B84]'
-                      }`}
-                    />
-                    <span className="truncate">{proj.title}</span>
-                  </div>
-
-                  <div className="flex items-center gap-1 shrink-0">
-                    {proj.lobby_code && (
-                      <span className="text-[10px] font-ethno-mono px-1 py-0.2 rounded bg-[#F5E3DC] text-[#C85A32]">
-                        {proj.lobby_code}
-                      </span>
+                  <button
+                    type="button"
+                    onClick={(e) => toggleExpandFolder(proj.id, e)}
+                    aria-label={isExpanded ? `Ciutkan ${proj.title}` : `Buka daftar catatan ${proj.title}`}
+                    aria-expanded={isExpanded}
+                    className="p-1 rounded hover:bg-[#DCD5C7]/60 text-[#6E665B] shrink-0 cursor-pointer"
+                  >
+                    {isExpanded ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
                     )}
-                    <span className="text-[10px] font-ethno-mono text-[#6E665B]">
-                      {pNotes.length}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectProject(proj.id);
+                      setExpandedFolderIds((prev) => ({ ...prev, [proj.id]: true }));
+                      onCloseMobileDrawer();
+                    }}
+                    className="flex-1 min-w-0 py-0.5 text-left flex items-center justify-between gap-1.5 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <Folder
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          proj.is_team_lobby ? 'text-[#A8431F]' : 'text-[#2B5B84]'
+                        }`}
+                      />
+                      <span className="truncate">{proj.title}</span>
                     </span>
-                  </div>
+
+                    <span className="flex items-center gap-1 shrink-0">
+                      {proj.lobby_code && (
+                        <span className="text-[10px] font-ethno-mono px-1 py-0.2 rounded bg-[#F5E3DC] text-[#A8431F] font-semibold">
+                          {proj.lobby_code}
+                        </span>
+                      )}
+                      <span className="text-[10px] font-ethno-mono text-[#6E665B]">
+                        {pNotes.length}
+                      </span>
+                    </span>
+                  </button>
                 </div>
 
                 {/* Nested Notes inside Folder (Obsidian/Zotero Tree) */}
@@ -366,7 +387,7 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
             <button
               type="button"
               onClick={() => onSelectTagFilter(null)}
-              className="text-[10px] underline text-[#C85A32] cursor-pointer"
+              className="text-[10px] underline text-[#A8431F] font-medium cursor-pointer"
             >
               Reset
             </button>
@@ -414,7 +435,12 @@ export const ZoteroSidebar: React.FC<ZoteroSidebarProps> = ({
   }
 
   return isMobileDrawerOpen ? (
-    <div className="lg:hidden fixed inset-0 z-50 flex">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Navigasi Vault dan Folder"
+      className="lg:hidden fixed inset-0 z-50 flex"
+    >
       <div
         className="fixed inset-0 bg-black/45"
         onClick={onCloseMobileDrawer}

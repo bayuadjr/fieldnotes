@@ -62,30 +62,76 @@ export function onWorkspaceChange(
 
 // ============================================================
 // Anti-Crash Emergency Draft Buffer (Synchronous localStorage)
+// Strips heavy base64 audio/image payloads so 5MB quota never crashes typing.
 // ============================================================
 const DRAFT_PREFIX = 'fieldnotes_emergency_draft_';
 
-export function writeEmergencyDraft(draft: EmergencyDraftBuffer): void {
+function stripMediaFromCellsForDraft(
+  cells?: EmergencyDraftBuffer['cells']
+): EmergencyDraftBuffer['cells'] {
+  if (!cells) return undefined;
+  return cells.map((c) => {
+    const copy = { ...c };
+    if (copy.audio_data_url) {
+      delete copy.audio_data_url;
+    }
+    if (copy.image_data_url) {
+      delete copy.image_data_url;
+    }
+    return copy;
+  });
+}
+
+export function writeEmergencyDraft(draft: EmergencyDraftBuffer): boolean {
+  if (!draft.note_id) return false;
   try {
-    localStorage.setItem(`${DRAFT_PREFIX}${draft.note_id}`, JSON.stringify(draft));
+    const lightDraft: EmergencyDraftBuffer = {
+      ...draft,
+      cells: stripMediaFromCellsForDraft(draft.cells),
+    };
+    localStorage.setItem(
+      `${DRAFT_PREFIX}${draft.note_id}`,
+      JSON.stringify(lightDraft)
+    );
+    return true;
   } catch {
-    // Ignore quota errors if storage is full
+    // Quota exceeded or storage unavailable: do not crash typing
+    return false;
   }
 }
 
 export function readEmergencyDraft(noteId: string): EmergencyDraftBuffer | null {
+  if (!noteId) return null;
   try {
     const raw = localStorage.getItem(`${DRAFT_PREFIX}${noteId}`);
     if (!raw) return null;
-    return JSON.parse(raw) as EmergencyDraftBuffer;
+    const parsed = JSON.parse(raw) as EmergencyDraftBuffer;
+    if (!parsed || parsed.note_id !== noteId) return null;
+    return parsed;
   } catch {
     return null;
   }
 }
 
 export function clearEmergencyDraft(noteId: string): void {
+  if (!noteId) return;
   try {
     localStorage.removeItem(`${DRAFT_PREFIX}${noteId}`);
+  } catch {
+    // Ignore
+  }
+}
+
+export function clearAllEmergencyDrafts(): void {
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(DRAFT_PREFIX)) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
   } catch {
     // Ignore
   }

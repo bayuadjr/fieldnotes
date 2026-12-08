@@ -5,28 +5,232 @@ import type {
   NoteLink,
   ProjectFolder,
   RelationLabel,
-  ThemeSuggestion,
 } from '../types/fieldnotes';
 
 const GEMINI_KEY_STORAGE = 'fieldnotes_gemini_api_key';
+const EXTERNAL_AI_CONSENT_STORAGE = 'fieldnotes_external_ai_consent';
+const DEFAULT_FETCH_TIMEOUT_MS = 15000;
 
+// ============================================================================
+// BYOK Gemini Key Management (sessionStorage by default; legacy localStorage purged)
+// ============================================================================
 export function getSavedGeminiKey(): string {
-  return localStorage.getItem(GEMINI_KEY_STORAGE) || '';
+  try {
+    // Purge any legacy key previously stored in localStorage
+    if (localStorage.getItem(GEMINI_KEY_STORAGE)) {
+      localStorage.removeItem(GEMINI_KEY_STORAGE);
+    }
+    return sessionStorage.getItem(GEMINI_KEY_STORAGE) || '';
+  } catch {
+    return '';
+  }
 }
 
 export function saveGeminiKey(key: string): void {
-  localStorage.setItem(GEMINI_KEY_STORAGE, key.trim());
+  const trimmed = key.trim();
+  try {
+    localStorage.removeItem(GEMINI_KEY_STORAGE);
+    if (!trimmed) {
+      sessionStorage.removeItem(GEMINI_KEY_STORAGE);
+    } else {
+      sessionStorage.setItem(GEMINI_KEY_STORAGE, trimmed);
+    }
+  } catch {
+    // Ignore storage access errors
+  }
 }
 
-/**
- * 1. On-Demand AI Workspace Link Matchmaker
- * Connects notes across different team members in a shared lobby so no perspective gets drowned out.
- */
+export function clearGeminiKey(): void {
+  try {
+    sessionStorage.removeItem(GEMINI_KEY_STORAGE);
+    localStorage.removeItem(GEMINI_KEY_STORAGE);
+  } catch {
+    // Ignore
+  }
+}
+
+// ============================================================================
+// Explicit Opt-In Consent for External AI (Gemini) & OpenAlex Requests (FN-02)
+// ============================================================================
+export function hasExternalAiConsent(): boolean {
+  try {
+    return sessionStorage.getItem(EXTERNAL_AI_CONSENT_STORAGE) === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+export function setExternalAiConsent(granted: boolean): void {
+  try {
+    if (granted) {
+      sessionStorage.setItem(EXTERNAL_AI_CONSENT_STORAGE, 'granted');
+    } else {
+      sessionStorage.removeItem(EXTERNAL_AI_CONSENT_STORAGE);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function clearExternalAiConsent(): void {
+  setExternalAiConsent(false);
+}
+
+// ============================================================================
+// Safe Fetch with AbortController Timeout & Sanitized Error Messages (FN-13)
+// ============================================================================
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function formatSafeApiError(serviceName: string, err: unknown, status?: number): string {
+  if (status === 401 || status === 403) {
+    return `${serviceName}: Autentikasi ditolak (HTTP ${status}). Periksa kembali API Key Anda di Pengaturan → AI.`;
+  }
+  if (status === 429) {
+    return `${serviceName}: Batas permintaan (rate limit HTTP 429) tercapai. Coba lagi beberapa saat.`;
+  }
+  if (status && status >= 400) {
+    return `${serviceName}: Permintaan gagal (HTTP ${status}).`;
+  }
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return `${serviceName}: Waktu tunggu koneksi habis (${Math.round(DEFAULT_FETCH_TIMEOUT_MS / 1000)} detik).`;
+  }
+  return `${serviceName}: Gagal terhubung ke layanan eksternal. Periksa koneksi internet Anda.`;
+}
+
+function sanitizeHttpsUrl(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// ============================================================================
+// Strict Anonymization Helpers Before ANY External Transmission (FN-02)
+// ============================================================================
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function redactIdentifierInText(
+  text: string,
+  realName: string | undefined,
+  placeholder: string
+): string {
+  if (!text || !realName || !realName.trim()) return text;
+  const trimmed = realName.trim();
+  if (trimmed.length < 2) return text;
+  try {
+    const regex = new RegExp(escapeRegExp(trimmed), 'gi');
+    return text.replace(regex, placeholder);
+  } catch {
+    return text;
+  }
+}
+
+export function getSafeInformantLabel(note: FieldNote): string {
+  if (note.is_anonymized) {
+    return note.informant_code?.trim() || 'Informan Anonim';
+  }
+  return note.informant_name || '';
+}
+
+function sanitizeTextForNote(note: FieldNote, text: string): string {
+  let result = text || '';
+  if (note.is_anonymized) {
+    const placeholder = note.informant_code?.trim() || '[Informan Anonim]';
+    result = redactIdentifierInText(result, note.informant_name, placeholder);
+  }
+  if (note.cells && note.cells.length > 0) {
+    for (const c of note.cells) {
+      if (c.is_anonymized && c.informant_name) {
+        result = redactIdentifierInText(result, c.informant_name, '[Informan Anonim]');
+      }
+    }
+  }
+  return result;
+}
+
+// Helper to flatten all modular cells (Teks, Wwc, Ruang) + Etik + Follow-up + footnotes safely
+function extractNoteFullText(note: FieldNote): string {
+  const parts: string[] = [sanitizeTextForNote(note, note.title)];
+  if (note.cells && note.cells.length > 0) {
+    for (const c of note.cells) {
+      if (c.type === 'wawancara') {
+        const isAnon = Boolean(note.is_anonymized || c.is_anonymized);
+        const inf = isAnon
+          ? note.informant_code?.trim() || 'Informan Anonim'
+          : c.informant_name || '';
+        const body = sanitizeTextForNote(note, c.content);
+        parts.push(`[Wawancara ${inf} ${c.informant_role || ''}]: ${body}`);
+      } else if (c.type === 'ruang') {
+        parts.push(
+          `[Ruang ${c.space_label || ''}]: ${sanitizeTextForNote(note, c.content)}`
+        );
+      } else {
+        parts.push(sanitizeTextForNote(note, c.content));
+      }
+    }
+  } else if (note.observation_text) {
+    parts.push(sanitizeTextForNote(note, note.observation_text));
+  }
+
+  if (note.interpretation_text?.trim()) {
+    parts.push(
+      `[Interpretasi Etik]: ${sanitizeTextForNote(note, note.interpretation_text)}`
+    );
+  }
+  if (note.followup_text?.trim()) {
+    parts.push(`[Tindak Lanjut]: ${sanitizeTextForNote(note, note.followup_text)}`);
+  }
+  if (note.footnotes_theory?.trim()) {
+    parts.push(
+      `[Catatan Kaki/Teori]: ${sanitizeTextForNote(note, note.footnotes_theory)}`
+    );
+  }
+  return parts.filter(Boolean).join('\n');
+}
+
+const VALID_RELATIONS = new Set<RelationLabel>([
+  'memperkuat',
+  'berkontradiksi',
+  'menjelaskan',
+  'perlu_diklarifikasi',
+  'ambigu',
+]);
+
+// ============================================================================
+// 1. On-Demand AI Workspace Link Matchmaker
+// ============================================================================
 export async function discoverTeamNoteLinks(
   projectId: string,
   notes: FieldNote[],
   existingLinks: NoteLink[]
-): Promise<{ links: NoteLink[]; usedLiveApi: boolean }> {
+): Promise<{
+  links: NoteLink[];
+  usedLiveApi: boolean;
+  errorMessage?: string;
+}> {
   if (notes.length < 2) {
     return { links: [], usedLiveApi: false };
   }
@@ -38,18 +242,20 @@ export async function discoverTeamNoteLinks(
   });
 
   const apiKey = getSavedGeminiKey();
+  const consentGranted = hasExternalAiConsent();
+  let apiErrorMessage: string | undefined;
 
-  // Attempt Live Gemini API Call if BYOK key is configured and online
-  if (apiKey && navigator.onLine) {
+  // Attempt Live Gemini API Call ONLY if BYOK key is set, user gave explicit consent, and online
+  if (apiKey && consentGranted && navigator.onLine) {
     try {
       const notesPayload = notes.map((n) => ({
         id: n.id,
         author: n.author_name,
         type: n.note_type,
-        title: n.title,
-        informant: n.informant_name,
-        observation: n.observation_text.slice(0, 600),
-        interpretation: n.interpretation_text.slice(0, 450),
+        title: sanitizeTextForNote(n, n.title),
+        informant: getSafeInformantLabel(n),
+        observation: sanitizeTextForNote(n, n.observation_text).slice(0, 600),
+        interpretation: sanitizeTextForNote(n, n.interpretation_text).slice(0, 450),
         tags: n.tags,
       }));
 
@@ -57,7 +263,7 @@ export async function discoverTeamNoteLinks(
 Tugas Anda adalah menghubungkan catatan lapangan dari anggota tim yang BERBEDA agar tidak ada perspektif peneliti yang tenggelam.
 Jangan pernah menghakimi siapa yang benar; kontradiksi adalah data berharga (Fault Lines).
 
-Daftar Catatan Lapangan Tim:
+Daftar Catatan Lapangan Tim (identitas informan sensitif telah disamarkan bila ditandai anonim):
 ${JSON.stringify(notesPayload, null, 2)}
 
 Temukan 2 hingga 4 pasangan catatan (utamakan antar penulis yang berbeda) yang memiliki keterkaitan semantik atau ketegangan data.
@@ -67,12 +273,11 @@ Kembalikan HANYA JSON array murni tanpa markdown block dengan skema:
     "source_note_id": "id_catatan_1",
     "target_note_id": "id_catatan_2",
     "relation_label": "memperkuat" | "berkontradiksi" | "menjelaskan" | "perlu_diklarifikasi" | "ambigu",
-    "rationale": "Penjelasan 1-2 kalimat mengapa kedua catatan ini berhubungan secara etnografis",
-    "confidence_score": 0.88
+    "rationale": "Penjelasan 1-2 kalimat mengapa kedua catatan ini berhubungan secara etnografis"
   }
 ]`;
 
-      const response = await fetch(
+      const response = await fetchWithTimeout(
         'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
         {
           method: 'POST',
@@ -90,7 +295,9 @@ Kembalikan HANYA JSON array murni tanpa markdown block dengan skema:
         }
       );
 
-      if (response.ok) {
+      if (!response.ok) {
+        apiErrorMessage = formatSafeApiError('Gemini API', null, response.status);
+      } else {
         const data = await response.json();
         const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
         const parsed = JSON.parse(rawText);
@@ -106,35 +313,43 @@ Kembalikan HANYA JSON array murni tanpa markdown block dengan skema:
               const pairKey = `${item.source_note_id}__${item.target_note_id}`;
               if (!existingPairs.has(pairKey)) {
                 existingPairs.add(pairKey);
+                const rel: RelationLabel = VALID_RELATIONS.has(item.relation_label)
+                  ? item.relation_label
+                  : 'perlu_diklarifikasi';
                 createdLinks.push({
                   id: `lnk_ai_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                   project_id: projectId,
                   source_note_id: item.source_note_id,
                   target_note_id: item.target_note_id,
                   link_type: 'ai_suggested',
-                  relation_label: (item.relation_label as RelationLabel) || 'menjelaskan',
-                  rationale: item.rationale || 'Keterkaitan semantik terdeteksi oleh Gemini AI.',
-                  confidence_score: Number(item.confidence_score) || 0.87,
+                  relation_label: rel,
+                  rationale:
+                    item.rationale ||
+                    'Saran keterkaitan oleh Gemini API (perlu verifikasi peneliti).',
                   status: 'pending',
                   created_by_id: 'ai_gemini',
-                  created_by_name: 'Gemini API (Live)',
+                  created_by_name: 'Gemini API (Draf AI)',
                   created_at: new Date().toISOString(),
                 });
               }
             }
           }
-          if (createdLinks.length > 0) {
-            return { links: createdLinks, usedLiveApi: true };
-          }
+          return { links: createdLinks, usedLiveApi: true };
         }
       }
-    } catch {
-      // Fallback to local semantic heuristic analyzer below
+    } catch (err) {
+      apiErrorMessage = formatSafeApiError('Gemini API', err);
     }
+  } else if (apiKey && !consentGranted) {
+    apiErrorMessage =
+      'Persetujuan privasi AI eksternal belum diaktifkan. Menggunakan pencocokan tag lokal tanpa mengirim data keluar browser.';
+  } else if (apiKey && !navigator.onLine) {
+    apiErrorMessage =
+      'Perangkat sedang offline. Menggunakan pencocokan tag lokal tanpa menghubungi Gemini API.';
   }
 
-  // Intelligent Local Ethnographic Semantic Matcher (Offline / Demo Fallback)
-  const candidates: NoteLink[] = [];
+  // Deterministic Local Fallback (NO fabricated anthropological conclusions, NO fake confidence scores)
+  const candidates: { overlapScore: number; link: NoteLink }[] = [];
 
   for (let i = 0; i < notes.length; i++) {
     for (let j = i + 1; j < notes.length; j++) {
@@ -143,229 +358,49 @@ Kembalikan HANYA JSON array murni tanpa markdown block dengan skema:
       const pairKey = `${a.id}__${b.id}`;
       if (existingPairs.has(pairKey)) continue;
 
-      const textA = `${a.title} ${a.observation_text} ${a.interpretation_text} ${a.tags.join(' ')}`.toLowerCase();
-      const textB = `${b.title} ${b.observation_text} ${b.interpretation_text} ${b.tags.join(' ')}`.toLowerCase();
-
+      const tagsA = new Set(a.tags.map((t) => t.toLowerCase()));
+      const sharedTags = b.tags.filter((t) => tagsA.has(t.toLowerCase()));
       const differentAuthors = a.author_id !== b.author_id;
 
-      let relation: RelationLabel = 'menjelaskan';
-      let rationale = '';
-      let confidence = 0.85;
+      // Only propose a deterministic link when there is genuine shared tag overlap or cross-author review prompt
+      if (sharedTags.length === 0 && !differentAuthors) continue;
 
-      if (
-        (textA.includes('rukun') || textA.includes('menyadari') || textA.includes('malu')) &&
-        (textB.includes('rebutan') || textB.includes('wadah') || textB.includes('tegur'))
-      ) {
-        relation = 'berkontradiksi';
-        rationale = `Perspektif ${a.author_name} mengenai norma kesopanan/kerukunan warga mengalami gesekan menarik dengan temuan ${b.author_name} tentang kompetisi fisik di lapangan.`;
-        confidence = 0.92;
-      } else if (
-        (textA.includes('sembako') || textA.includes('80.000') || textA.includes('sumur')) &&
-        (textB.includes('tanaman') || textB.includes('debu') || textB.includes('solastalgia'))
-      ) {
-        relation = 'memperkuat';
-        rationale = `Tekanan ekonomi rumah tangga yang dicatat ${a.author_name} memperkuat observasi sensorik ${b.author_name} mengenai penghematan air ekstrem di pekarangan rumah.`;
-        confidence = 0.89;
-      } else if (
-        (textA.includes('ibu e.') || textA.includes('3 kilo') || textA.includes('30 langkah')) &&
-        (textB.includes('ibu s.') || textB.includes('15 langkah') || textB.includes('tandon'))
-      ) {
-        relation = 'menjelaskan';
-        rationale = `Perbandingan jarak spasial dan beban angkut antara catatan ${a.author_name} dan ${b.author_name} memperlihatkan ketimpangan akses fisik warga terhadap satu titik tandon yang sama.`;
-        confidence = 0.91;
-      } else if (differentAuthors) {
-        relation = 'perlu_diklarifikasi';
-        rationale = `Catatan ${a.author_name} ("${a.title.slice(0, 42)}...") dan catatan ${b.author_name} ("${b.title.slice(0, 42)}...") mengamati fenomena dari lensa berbeda dan perlu didialogkan tim.`;
-        confidence = 0.83;
-      } else {
-        relation = 'memperkuat';
-        rationale = `Kesinambungan pola observasi antara "${a.title.slice(0, 38)}..." dan "${b.title.slice(0, 38)}...".`;
-        confidence = 0.81;
-      }
+      const relation: RelationLabel = 'perlu_diklarifikasi';
+      const rationale =
+        sharedTags.length > 0
+          ? `[Heuristik Lokal — Bukan AI] Catatan "${a.title.slice(0, 42)}" dan "${b.title.slice(0, 42)}" berbagi tag: ${sharedTags.map((t) => `#${t}`).join(', ')}. Tinjau secara manual apakah keduanya saling memperkuat, berkontradiksi, atau ambigu.`
+          : `[Heuristik Lokal — Bukan AI] Catatan dari peneliti berbeda (${a.author_name} & ${b.author_name}) dalam folder yang sama. Periksa secara manual apakah terdapat keterkaitan atau ketegangan temuan.`;
 
       candidates.push({
-        id: `lnk_ai_${Date.now()}_${i}_${j}`,
-        project_id: projectId,
-        source_note_id: a.id,
-        target_note_id: b.id,
-        link_type: 'ai_suggested',
-        relation_label: relation,
-        rationale,
-        confidence_score: confidence,
-        status: 'pending',
-        created_by_id: 'ai_local',
-        created_by_name: 'Ethnographic Co-Thinker (Draft)',
-        created_at: new Date().toISOString(),
+        overlapScore: sharedTags.length * 2 + (differentAuthors ? 1 : 0),
+        link: {
+          id: `lnk_loc_${Date.now()}_${i}_${j}`,
+          project_id: projectId,
+          source_note_id: a.id,
+          target_note_id: b.id,
+          link_type: 'shared_theme',
+          relation_label: relation,
+          rationale,
+          status: 'pending',
+          created_by_id: 'local_heuristic',
+          created_by_name: 'Heuristik Lokal (Tag/Penulis)',
+          created_at: new Date().toISOString(),
+        },
       });
     }
   }
 
-  // Prioritize cross-author connections first so quieter team members are connected!
-  candidates.sort((x, y) => (y.confidence_score || 0) - (x.confidence_score || 0));
-  return { links: candidates.slice(0, 3), usedLiveApi: false };
+  candidates.sort((x, y) => y.overlapScore - x.overlapScore);
+  return {
+    links: candidates.slice(0, 3).map((c) => c.link),
+    usedLiveApi: false,
+    errorMessage: apiErrorMessage,
+  };
 }
 
-/**
- * 2. On-Demand Theme Detector for an individual FieldNote
- * Rule: Human writes first, AI speaks last. Researcher decides: Accept / Reject / Ambiguous.
- */
-export async function detectThemesForNote(
-  note: FieldNote
-): Promise<{ suggestions: ThemeSuggestion[]; usedLiveApi: boolean }> {
-  const apiKey = getSavedGeminiKey();
-
-  if (apiKey && navigator.onLine) {
-    try {
-      const prompt = `Analisis catatan lapangan etnografi berikut dan sarankan 3 tema konseptual yang muncul.
-Jangan pernah mengklaim kebenaran mutlak; sertakan kutipan langsung dari teks sebagai jejak bukti (traceability).
-
-Judul: ${note.title}
-Observasi (Emik): ${note.observation_text}
-Interpretasi Peneliti (Etik): ${note.interpretation_text}
-
-Kembalikan HANYA JSON array murni dengan skema:
-[
-  {
-    "theme_name": "Nama Tema Singkat (3-6 kata)",
-    "rationale": "Alasan metodologis mengapa tema ini relevan",
-    "quote_snippet": "Kutipan kalimat asli dari observasi/interpretasi",
-    "confidence_score": 0.90
-  }
-]`;
-
-      const response = await fetch(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0.3,
-              responseMimeType: 'application/json',
-            },
-          }),
-        }
-      );
-
-      if (response.ok) {
-        const data = await response.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-        const parsed = JSON.parse(rawText);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return {
-            suggestions: parsed.map((item, idx) => ({
-              id: `thm_ai_${Date.now()}_${idx}`,
-              note_id: note.id,
-              project_id: note.project_id,
-              theme_name: item.theme_name || 'Tema Etnografis Baru',
-              rationale: item.rationale || 'Terdeteksi dari pola narasi observasi.',
-              quote_snippet: item.quote_snippet || note.observation_text.slice(0, 90),
-              confidence_score: Number(item.confidence_score) || 0.88,
-              status: 'pending',
-              suggested_by: 'ai',
-              created_at: new Date().toISOString(),
-            })),
-            usedLiveApi: true,
-          };
-        }
-      }
-    } catch {
-      // Fallback below
-    }
-  }
-
-  // Context-aware local theme extraction fallback
-  const sentences = note.observation_text
-    .split(/[.!?\n]+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 20);
-  const firstQuote = sentences[0] || note.observation_text.slice(0, 100);
-  const secondQuote = sentences[1] || note.interpretation_text.slice(0, 100) || firstQuote;
-
-  const combined = `${note.title} ${note.observation_text} ${note.interpretation_text}`.toLowerCase();
-  const suggestions: ThemeSuggestion[] = [];
-
-  if (combined.includes('air') || combined.includes('sumur') || combined.includes('tandon')) {
-    suggestions.push({
-      id: `thm_loc_${Date.now()}_1`,
-      note_id: note.id,
-      project_id: note.project_id,
-      theme_name: 'Negosiasi Hak Air & Beban Domestik',
-      rationale:
-        'Catatan menyoroti bagaimana kelangkaan air memaksa penataan ulang prioritas tubuh dan pengeluaran rumah tangga.',
-      quote_snippet: firstQuote,
-      confidence_score: 0.91,
-      status: 'pending',
-      suggested_by: 'ai',
-      created_at: new Date().toISOString(),
-    });
-  }
-
-  if (combined.includes('malu') || combined.includes('sungkan') || combined.includes('rukun') || combined.includes('rebutan')) {
-    suggestions.push({
-      id: `thm_loc_${Date.now()}_2`,
-      note_id: note.id,
-      project_id: note.project_id,
-      theme_name: 'Etika Kerukunan vs Tekanan Krisis',
-      rationale:
-        'Muncul ketegangan antara menjaga harmoni sosial di depan tetangga/tamu dengan desakan kebutuhan material.',
-      quote_snippet: secondQuote,
-      confidence_score: 0.87,
-      status: 'pending',
-      suggested_by: 'ai',
-      created_at: new Date().toISOString(),
-    });
-  }
-
-  suggestions.push({
-    id: `thm_loc_${Date.now()}_3`,
-    note_id: note.id,
-    project_id: note.project_id,
-    theme_name: 'Agensi & Strategi Bertahan Sehari-hari',
-    rationale:
-      'Subjek riset tidak pasif, melainkan terus mempraktikkan taktik adaptasi mikro di tengah keterbatasan infrastruktur.',
-    quote_snippet: secondQuote,
-    confidence_score: 0.84,
-    status: 'pending',
-    suggested_by: 'ai',
-    created_at: new Date().toISOString(),
-  });
-
-  return { suggestions: suggestions.slice(0, 3), usedLiveApi: false };
-}
-
-// Helper to flatten all modular cells (Teks, Wwc, Ruang) + footnotes for folder-level AI
-function extractNoteFullText(note: FieldNote): string {
-  const parts: string[] = [note.title];
-  if (note.cells && note.cells.length > 0) {
-    for (const c of note.cells) {
-      if (c.type === 'wawancara') {
-        const inf = c.is_anonymized ? 'Informan Anonim' : c.informant_name || '';
-        parts.push(`[Wawancara ${inf} ${c.informant_role || ''}]: ${c.content}`);
-      } else if (c.type === 'ruang') {
-        parts.push(`[Ruang ${c.space_label || ''}]: ${c.content}`);
-      } else {
-        parts.push(c.content);
-      }
-    }
-  } else {
-    if (note.observation_text) parts.push(note.observation_text);
-    if (note.interpretation_text) parts.push(note.interpretation_text);
-    if (note.followup_text) parts.push(note.followup_text);
-  }
-  if (note.footnotes_theory) {
-    parts.push(`[Catatan Kaki/Teori]: ${note.footnotes_theory}`);
-  }
-  return parts.filter(Boolean).join('\n');
-}
-
-/**
- * 3. Folder-Level AI Summary (Works for both Personal Vault & Shared Team Lobby Folders)
- */
+// ============================================================================
+// 2. Folder-Level AI Summary (Strict Anonymization + Consent + Honest Extractive Fallback)
+// ============================================================================
 export async function generateFolderSummary(
   project: ProjectFolder,
   notes: FieldNote[]
@@ -376,6 +411,7 @@ export async function generateFolderSummary(
       folder_title: project.title,
       generated_at: now,
       used_live_api: false,
+      is_extractive_fallback: true,
       executive_synthesis:
         'Belum ada catatan lapangan di dalam folder ini untuk dirangkum.',
       dominant_themes: [],
@@ -386,35 +422,38 @@ export async function generateFolderSummary(
   }
 
   const apiKey = getSavedGeminiKey();
+  const consentGranted = hasExternalAiConsent();
+  let apiErrorMessage: string | undefined;
+
   const payload = notes.map((n) => ({
-    title: n.title,
+    title: sanitizeTextForNote(n, n.title),
     author: n.author_name,
     location: n.location_detail,
-    informant: n.is_anonymized ? n.informant_code : n.informant_name,
+    informant: getSafeInformantLabel(n),
     tags: n.tags,
     text: extractNoteFullText(n).slice(0, 1200),
   }));
 
-  if (apiKey && navigator.onLine) {
+  if (apiKey && consentGranted && navigator.onLine) {
     try {
-      const prompt = `Anda adalah editor jurnal antropologi dan sosiologi.
-Susun sebuah ABSTRAK AKADEMIK yang utuh dan mengalir dalam bahasa Indonesia baku berdasarkan seluruh catatan lapangan di folder "${project.title}" (${project.location}).
+      const prompt = `Anda adalah asisten penyuntingan draf etnografi.
+Susun sebuah DRAF ABSTRAK AWAL dalam bahasa Indonesia baku berdasarkan catatan lapangan di folder "${project.title}" (${project.location}).
 
-Aturan ketat penulisan abstrak:
-- Tulis dalam 1 hingga 2 paragraf narasi ilmiah yang padat dan kohesif (150–250 kata).
-- Cakup secara alami: (1) konteks sosial-spasial lapangan, (2) temuan empiris utama dari observasi dan wawancara, (3) dinamika atau ketegangan sosial yang muncul, serta (4) implikasi konseptualnya.
-- DILARANG menyebutkan jumlah teknis catatan, jumlah sel, jumlah tag, atau daftar poin/bullet.
+Aturan ketat:
+- Tulis 1 hingga 2 paragraf ringkas (150–250 kata) yang strictly berpijak pada data catatan yang diberikan — DILARANG mengarang temuan atau klaim di luar data.
+- Sebutkan secara implisit atau eksplisit judul catatan rujukan bila relevan, dan tandai bila terdapat ketegangan/perbedaan sudut pandang antar catatan.
+- Jangan menyebutkan identitas asli informan yang sudah disamarkan.
 
 Data Catatan Folder:
 ${JSON.stringify(payload, null, 2)}
 
 Kembalikan HANYA JSON objek murni tanpa markdown dengan skema:
 {
-  "abstract_text": "Teks abstrak akademik yang mengalir dalam 1-2 paragraf...",
+  "abstract_text": "Teks draf abstrak awal...",
   "keywords": ["kata kunci 1", "kata kunci 2", "kata kunci 3", "kata kunci 4"]
 }`;
 
-      const response = await fetch(
+      const response = await fetchWithTimeout(
         'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
         {
           method: 'POST',
@@ -432,7 +471,9 @@ Kembalikan HANYA JSON objek murni tanpa markdown dengan skema:
         }
       );
 
-      if (response.ok) {
+      if (!response.ok) {
+        apiErrorMessage = formatSafeApiError('Gemini API', null, response.status);
+      } else {
         const data = await response.json();
         const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
         const parsed = JSON.parse(rawText);
@@ -444,6 +485,7 @@ Kembalikan HANYA JSON objek murni tanpa markdown dengan skema:
             folder_title: project.title,
             generated_at: now,
             used_live_api: true,
+            is_extractive_fallback: false,
             executive_synthesis: parsed.abstract_text || parsed.executive_synthesis,
             keywords,
             dominant_themes: keywords,
@@ -452,14 +494,21 @@ Kembalikan HANYA JSON objek murni tanpa markdown dengan skema:
             researcher_perspectives: [],
           };
         }
+        apiErrorMessage = 'Gemini API mengembalikan respons kosong atau tidak valid.';
       }
-    } catch {
-      // Fall back to local academic abstract synthesizer below
+    } catch (err) {
+      apiErrorMessage = formatSafeApiError('Gemini API', err);
     }
+  } else if (apiKey && !consentGranted) {
+    apiErrorMessage =
+      'Persetujuan privasi AI eksternal belum diaktifkan. Menampilkan ringkasan ekstraktif lokal (tanpa mengirim data keluar browser).';
+  } else if (apiKey && !navigator.onLine) {
+    apiErrorMessage =
+      'Perangkat sedang offline. Menampilkan ringkasan ekstraktif lokal.';
   }
 
-  // Local Academic Abstract Synthesizer (Substantive narrative prose, zero technical stat dumps)
-  const substantiveSentences: string[] = [];
+  // Honest Deterministic Extractive Fallback (NO fabricated anthropological conclusions)
+  const excerpts: string[] = [];
   const footnoteConcepts: string[] = [];
   const cleanKeywordsSet = new Set<string>();
 
@@ -472,80 +521,50 @@ Kembalikan HANYA JSON objek murni tanpa markdown dengan skema:
       footnoteConcepts.push(n.footnotes_theory.trim());
     }
 
-    const rawBody = extractNoteFullText(n)
+    const rawBody = sanitizeTextForNote(n, n.observation_text || extractNoteFullText(n))
       .replace(/\[[^\]]+\]:?\s*/g, '')
       .replace(/^[-•]\s*/gm, '');
-    const sentences = rawBody
+    const firstSentence = rawBody
       .split(/(?<=[.!?])\s+/)
       .map((s) => s.trim())
-      .filter(
-        (s) =>
-          s.length >= 45 &&
-          s.length <= 260 &&
-          !s.toLowerCase().startsWith('catatan ') &&
-          !s.includes('http')
-      );
+      .find((s) => s.length >= 30 && s.length <= 240 && !s.includes('http'));
 
-    if (sentences[0]) {
-      substantiveSentences.push(sentences[0]);
+    if (firstSentence) {
+      excerpts.push(`• "${n.title}": ${firstSentence}`);
+    } else {
+      excerpts.push(`• "${n.title}" (${n.note_type}, ${n.observed_at.slice(0, 10)})`);
     }
   }
 
-  const combinedLower = notes.map(extractNoteFullText).join(' ').toLowerCase();
-  let conceptualClosing =
-    'Temuan-temuan di lapangan memperlihatkan bagaimana warga menegosiasikan keterbatasan material melalui praktik adaptasi sehari-hari dan relasi sosial setempat.';
-
-  if (
-    (combinedLower.includes('air') || combinedLower.includes('sumur')) &&
-    (combinedLower.includes('malu') || combinedLower.includes('rebutan'))
-  ) {
-    conceptualClosing =
-      'Secara konseptual, dinamika di lapangan memperlihatkan bahwa kelangkaan sumber daya domestik tidak hanya memicu pengorbanan ekonomi rumah tangga, melainkan juga membentuk hierarki akses, beban emosional, serta ketegangan antara norma kerukunan dan kompetisi fisik di ruang komunal.';
-  } else if (
-    combinedLower.includes('timbangan') ||
-    combinedLower.includes('nyaur') ||
-    combinedLower.includes('ekonomi moral')
-  ) {
-    conceptualClosing =
-      'Temuan ini menegaskan bahwa transaksi ekonomi di pasar tradisional bertumpu pada performa kepercayaan tatap muka dan resiprositas moral yang kerap berbenturan dengan rasionalitas instrumen digital maupun birokrasi formal.';
-  } else if (
-    combinedLower.includes('pekarangan') ||
-    combinedLower.includes('kos') ||
-    combinedLower.includes('rewang')
-  ) {
-    conceptualClosing =
-      'Analisis awal menunjukkan adanya pergeseran makna ruang hidup dan solidaritas komunal ketika komodifikasi ruang berhadapan dengan etika kehadiran fisik dalam ritual warga.';
-  }
-
   const contextLead = project.description?.trim()
-    ? `Kajian lapangan di ${project.title} (${project.location}) menelusuri ${project.description
-        .trim()
-        .replace(/^[A-Z]/, (c) => c.toLowerCase())
-        .replace(/\.$/, '')}.`
-    : `Penelitian etnografis di ${project.title} (${project.location}) mengkaji dinamika sosial dan pengalaman keseharian warga di lokasi amatan.`;
+    ? `Ringkasan ekstraktif lokal untuk folder "${project.title}" (${project.location}): ${project.description.trim()}`
+    : `Ringkasan ekstraktif lokal untuk folder "${project.title}" (${project.location}).`;
 
-  const empiricalBody = substantiveSentences.slice(0, 3).join(' ');
-  const theoryClause =
-    footnoteConcepts.length > 0
-      ? ` Pembacaan temuan ini berdialog dengan kerangka konseptual ${footnoteConcepts
-          .slice(0, 2)
-          .join('; ')}.`
+  const empiricalBody =
+    excerpts.length > 0
+      ? `Cuplikan langsung dari catatan di folder ini:\n${excerpts.slice(0, 5).join('\n')}`
       : '';
 
-  const abstractProse = [
-    contextLead,
-    empiricalBody,
-    `${conceptualClosing}${theoryClause}`,
-  ]
+  const theoryClause =
+    footnoteConcepts.length > 0
+      ? `Rujukan/catatan kaki yang tercatat peneliti: ${footnoteConcepts.slice(0, 3).join('; ')}.`
+      : '';
+
+  const disclaimer =
+    'Catatan: Ringkasan ini disusun secara ekstraktif di browser lokal tanpa pemrosesan AI generatif. Untuk sintesis analitis penuh, peneliti tetap memegang kendali interpretasi.';
+
+  const abstractProse = [contextLead, empiricalBody, theoryClause, disclaimer]
     .filter(Boolean)
     .join('\n\n');
 
-  const keywords = Array.from(cleanKeywordsSet).slice(0, 5);
+  const keywords = Array.from(cleanKeywordsSet).slice(0, 6);
 
   return {
     folder_title: project.title,
     generated_at: now,
     used_live_api: false,
+    is_extractive_fallback: true,
+    error_message: apiErrorMessage,
     executive_synthesis: abstractProse,
     keywords,
     dominant_themes: keywords,
@@ -705,7 +724,8 @@ const ETHNOGRAPHIC_BIBLIOGRAPHY_CATALOG: LocalBibSeed[] = [
 ];
 
 /**
- * Extracts a concise academic search query from the folder's notes (for Google Scholar / OpenAlex).
+ * Extracts a concise bilingual-aware academic search query from the folder's notes (FN-18).
+ * Does NOT exclude Indonesian-language ethnographic scholarship.
  */
 async function buildScholarlySearchQuery(
   project: ProjectFolder,
@@ -713,16 +733,17 @@ async function buildScholarlySearchQuery(
 ): Promise<string> {
   const combined = notes.map(extractNoteFullText).join(' ').toLowerCase();
   const apiKey = getSavedGeminiKey();
+  const consentGranted = hasExternalAiConsent();
 
-  if (apiKey && navigator.onLine) {
+  if (apiKey && consentGranted && navigator.onLine) {
     try {
       const digest = notes.slice(0, 6).map((n) => ({
-        title: n.title,
+        title: sanitizeTextForNote(n, n.title),
         tags: n.tags,
-        footnotes: n.footnotes_theory || '',
+        footnotes: sanitizeTextForNote(n, n.footnotes_theory || ''),
         excerpt: extractNoteFullText(n).slice(0, 350),
       }));
-      const resp = await fetch(
+      const resp = await fetchWithTimeout(
         'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
         {
           method: 'POST',
@@ -735,7 +756,7 @@ async function buildScholarlySearchQuery(
               {
                 parts: [
                   {
-                    text: `Extract ONE concise English academic search query (4 to 7 words) suitable for Google Scholar to find sociology/anthropology papers matching these fieldnotes in "${project.title}": ${JSON.stringify(
+                    text: `Extract ONE concise academic search query (4 to 7 words) suitable for OpenAlex to find anthropology/sociology literature matching these fieldnotes in "${project.title}". Support both Indonesian-language ethnographic scholarship and international literature (keep key Indonesian/local terms when they represent core concepts, do not force English-only exclusion): ${JSON.stringify(
                       digest
                     )}. Return ONLY the plain query string, no quotes or JSON.`,
                   },
@@ -758,38 +779,31 @@ async function buildScholarlySearchQuery(
     }
   }
 
-  // Local domain concept mapping -> crisp academic query
-  const concepts: string[] = [];
-  if (combined.includes('air') || combined.includes('sumur') || combined.includes('tandon')) {
-    concepts.push('water insecurity');
-  }
-  if (combined.includes('malu') || combined.includes('sungkan') || combined.includes('solastalgia')) {
-    concepts.push('emotional distress');
-  }
-  if (combined.includes('wutich') || combined.includes('sultana')) {
-    concepts.push('household water hierarchy');
-  }
-  if (combined.includes('pasar') || combined.includes('timbangan') || combined.includes('nyaur')) {
-    concepts.push('moral economy traditional market trust');
-  }
-  if (combined.includes('pekarangan') || combined.includes('kos') || combined.includes('rewang')) {
-    concepts.push('rural space commodification moral economy');
-  }
-
-  if (concepts.length > 0) {
-    return concepts.slice(0, 3).join(' ');
-  }
-
-  // Generic keyword extraction from tags & title
+  // Local domain concept extraction preserving Indonesian & international ethnographic terms
   const tagWords = notes
     .flatMap((n) => n.tags)
-    .map((t) => t.replace(/[-_]+/g, ' '))
+    .map((t) => t.replace(/[-_]+/g, ' ').trim())
     .filter((w) => w.length > 3);
+
   if (tagWords.length > 0) {
-    return `ethnography ${Array.from(new Set(tagWords)).slice(0, 4).join(' ')}`;
+    return `etnografi ${Array.from(new Set(tagWords)).slice(0, 4).join(' ')}`;
   }
 
-  return `ethnography ${project.title}`;
+  const concepts: string[] = [];
+  if (combined.includes('air') || combined.includes('sumur') || combined.includes('tandon')) {
+    concepts.push('etnografi air domestik');
+  }
+  if (combined.includes('pasar') || combined.includes('timbangan') || combined.includes('nyaur')) {
+    concepts.push('ekonomi moral pasar tradisional');
+  }
+  if (combined.includes('pekarangan') || combined.includes('kos') || combined.includes('rewang')) {
+    concepts.push('ruang desa pekarangan');
+  }
+  if (concepts.length > 0) {
+    return concepts.slice(0, 2).join(' ');
+  }
+
+  return `etnografi ${project.title}`;
 }
 
 function formatAuthorShort(fullName: string): string {
@@ -803,29 +817,38 @@ function formatAuthorShort(fullName: string): string {
   return `${last}, ${initials}`;
 }
 
-/**
- * 4. Folder-Level Academic Bibliography Search (Live OpenAlex + Google Scholar Links + Zotero .bib)
- */
+// ============================================================================
+// 4. Folder-Level Academic Bibliography Search (OpenAlex API + Offline Catalog)
+// ============================================================================
 export async function generateFolderBibliography(
   project: ProjectFolder,
   notes: FieldNote[],
   customQuery?: string
-): Promise<{ entries: BibliographyEntry[]; usedLiveApi: boolean; searchQuery: string }> {
+): Promise<{
+  entries: BibliographyEntry[];
+  usedLiveApi: boolean;
+  searchQuery: string;
+  errorMessage?: string;
+}> {
   if (notes.length === 0) {
     return { entries: [], usedLiveApi: false, searchQuery: '' };
   }
 
   const searchQuery =
     customQuery?.trim() || (await buildScholarlySearchQuery(project, notes));
+  const consentGranted = hasExternalAiConsent();
+  let apiErrorMessage: string | undefined;
 
-  // 1. Live Academic Literature Search via OpenAlex (CORS-enabled, indexes Google Scholar-equivalent journals & books)
-  if (navigator.onLine) {
+  // 1. Live Academic Literature Search via OpenAlex API (requires explicit external consent)
+  if (consentGranted && navigator.onLine) {
     try {
       const url = `https://api.openalex.org/works?search=${encodeURIComponent(
         searchQuery
       )}&per-page=6&sort=relevance_score:desc&select=id,doi,title,publication_year,authorships,primary_location,cited_by_count`;
-      const response = await fetch(url);
-      if (response.ok) {
+      const response = await fetchWithTimeout(url);
+      if (!response.ok) {
+        apiErrorMessage = formatSafeApiError('OpenAlex API', null, response.status);
+      } else {
         const data = await response.json();
         const results = Array.isArray(data?.results) ? data.results : [];
         if (results.length > 0) {
@@ -848,15 +871,18 @@ export async function generateFolderBibliography(
               const venue =
                 w.primary_location?.source?.display_name ||
                 'Academic Publication';
-              const doiUrl = w.doi ? String(w.doi) : undefined;
+              // FN-15: Validate doi_url protocol strictly (https:// only)
+              const doiUrl = sanitizeHttpsUrl(w.doi);
               const scholarUrl = `https://scholar.google.com/scholar?q=${encodeURIComponent(
                 `${title} ${firstAuthor}`
               )}`;
-              const bibKey = `${firstAuthor
-                .split(/\s+/)
-                .pop()
-                ?.toLowerCase()
-                .replace(/[^a-z]/g, '') || 'ref'}${year}_${idx + 1}`;
+              const bibKey = `${
+                firstAuthor
+                  .split(/\s+/)
+                  .pop()
+                  ?.toLowerCase()
+                  .replace(/[^a-z]/g, '') || 'ref'
+              }${year}_${idx + 1}`;
 
               return {
                 id: `bib_oa_${idx}_${Date.now()}`,
@@ -888,10 +914,17 @@ export async function generateFolderBibliography(
             return { entries, usedLiveApi: true, searchQuery };
           }
         }
+        apiErrorMessage = `OpenAlex API tidak menemukan hasil untuk kueri "${searchQuery}". Menampilkan katalog rujukan offline.`;
       }
-    } catch {
-      // Fall back to curated offline catalog below
+    } catch (err) {
+      apiErrorMessage = formatSafeApiError('OpenAlex API', err);
     }
+  } else if (!consentGranted) {
+    apiErrorMessage =
+      'Persetujuan layanan eksternal belum diaktifkan. Menampilkan katalog rujukan offline lokal.';
+  } else {
+    apiErrorMessage =
+      'Perangkat sedang offline. Menampilkan katalog rujukan offline lokal.';
   }
 
   // 2. Offline Curated Scholarly Bibliography Fallback
@@ -944,6 +977,7 @@ export async function generateFolderBibliography(
       })),
       usedLiveApi: false,
       searchQuery,
+      errorMessage: apiErrorMessage,
     };
   }
 
@@ -952,5 +986,6 @@ export async function generateFolderBibliography(
     entries: scored.slice(0, 6).map((s) => s.entry),
     usedLiveApi: false,
     searchQuery,
+    errorMessage: apiErrorMessage,
   };
 }

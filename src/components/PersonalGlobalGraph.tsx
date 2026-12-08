@@ -18,6 +18,7 @@ import type {
 } from '../types/fieldnotes';
 import { db, notifyWorkspaceChange } from '../db/localDb';
 import { discoverTeamNoteLinks } from '../services/aiService';
+import { drawRoundedRect } from '../utils/canvasHelper';
 
 interface PersonalGlobalGraphProps {
   currentUser: ResearcherProfile;
@@ -153,6 +154,12 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
   const draggingNodeRef = useRef<GlobalSimNode | null>(null);
   const isPanningRef = useRef<boolean>(false);
   const lastMouseRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const canvasSizeRef = useRef<{ width: number; height: number }>({ width: 640, height: 390 });
+  const wakeSimRef = useRef<() => void>(() => {});
+  const hoveredNodeIdRef = useRef<string | null>(null);
+  const selectedNodeIdRef = useRef<string | null>(null);
+  const zoomRef = useRef<number>(1);
+  const combinedLinksRef = useRef<NoteLink[]>([]);
 
   const visibleNotes = useMemo(() => {
     if (filterFolderId === 'ALL') return personalNotes;
@@ -185,34 +192,78 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
         radius: 20,
       };
     });
+    wakeSimRef.current();
   }, [visibleNotes, folderColorMap]);
 
-  // Physics loop (Obsidian .obsidian/graph.json parameters)
   useEffect(() => {
-    let animId: number;
+    combinedLinksRef.current = combinedLinks;
+    hoveredNodeIdRef.current = HoveredNodeId;
+    selectedNodeIdRef.current = selectedNodeId;
+    zoomRef.current = zoom;
+    wakeSimRef.current();
+  }, [combinedLinks, HoveredNodeId, selectedNodeId, zoom]);
+
+  useEffect(() => {
+    if (!showLinkModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowLinkModal(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showLinkModal]);
+
+  // Physics loop with settle/idle stop & ResizeObserver caching (FN-16)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const updateSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        canvasSizeRef.current = { width: rect.width, height: rect.height };
+      }
+    };
+    updateSize();
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        updateSize();
+        wake();
+      });
+      ro.observe(canvas);
+    }
+
+    let animId: number | null = null;
+    let idleFrames = 0;
     const REPEL = 3200;
     const CENTER = 0.015;
     const LINK_DIST = 185;
+    const SETTLE_THRESHOLD = 0.08;
 
     const tick = () => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
+      animId = null;
+      if (document.visibilityState === 'hidden') return;
+
+      const curCanvas = canvasRef.current;
+      if (!curCanvas) return;
+      const ctx = curCanvas.getContext('2d');
       if (!ctx) return;
 
       const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      if (
-        canvas.width !== Math.floor(rect.width * dpr) ||
-        canvas.height !== Math.floor(rect.height * dpr)
-      ) {
-        canvas.width = Math.floor(rect.width * dpr);
-        canvas.height = Math.floor(rect.height * dpr);
+      const { width, height } = canvasSizeRef.current;
+      const targetW = Math.max(1, Math.floor(width * dpr));
+      const targetH = Math.max(1, Math.floor(height * dpr));
+      if (curCanvas.width !== targetW || curCanvas.height !== targetH) {
+        curCanvas.width = targetW;
+        curCanvas.height = targetH;
       }
 
-      const width = rect.width;
-      const height = rect.height;
       const nodes = nodesRef.current;
+      const curLinks = combinedLinksRef.current;
+      const curHovered = hoveredNodeIdRef.current;
+      const curSelected = selectedNodeIdRef.current;
+      const curZoom = zoomRef.current;
 
       for (let i = 0; i < nodes.length; i++) {
         const a = nodes[i];
@@ -234,7 +285,7 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
       }
 
       const nodeById = new Map(nodes.map((n) => [n.id, n]));
-      for (const lnk of combinedLinks) {
+      for (const lnk of curLinks) {
         const src = nodeById.get(lnk.source_note_id);
         const tgt = nodeById.get(lnk.target_note_id);
         if (!src || !tgt) continue;
@@ -254,12 +305,14 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
         }
       }
 
+      let totalEnergy = 0;
       for (const n of nodes) {
         if (draggingNodeRef.current?.id === n.id) continue;
         n.vx *= 0.78;
         n.vy *= 0.78;
         n.x += n.vx;
         n.y += n.vy;
+        totalEnergy += Math.abs(n.vx) + Math.abs(n.vy);
       }
 
       // Render
@@ -286,32 +339,32 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
       }
 
       ctx.translate(width / 2 + panRef.current.x, height / 2 + panRef.current.y);
-      ctx.scale(zoom, zoom);
+      ctx.scale(curZoom, curZoom);
 
       const neighbors = new Set<string>();
-      if (HoveredNodeId) {
-        neighbors.add(HoveredNodeId);
-        combinedLinks.forEach((l) => {
-          if (l.source_note_id === HoveredNodeId) neighbors.add(l.target_note_id);
-          if (l.target_note_id === HoveredNodeId) neighbors.add(l.source_note_id);
+      if (curHovered) {
+        neighbors.add(curHovered);
+        curLinks.forEach((l) => {
+          if (l.source_note_id === curHovered) neighbors.add(l.target_note_id);
+          if (l.target_note_id === curHovered) neighbors.add(l.source_note_id);
         });
       }
 
       // Draw edges
-      for (const lnk of combinedLinks) {
+      for (const lnk of curLinks) {
         const src = nodeById.get(lnk.source_note_id);
         const tgt = nodeById.get(lnk.target_note_id);
         if (!src || !tgt) continue;
 
         const isCrossFolder = src.projectId !== tgt.projectId;
         const activeHover =
-          !HoveredNodeId ||
-          lnk.source_note_id === HoveredNodeId ||
-          lnk.target_note_id === HoveredNodeId;
+          !curHovered ||
+          lnk.source_note_id === curHovered ||
+          lnk.target_note_id === curHovered;
 
         ctx.save();
         ctx.globalAlpha = activeHover ? 1 : 0.16;
-        ctx.strokeStyle = isCrossFolder ? '#C85A32' : '#6E665B';
+        ctx.strokeStyle = isCrossFolder ? '#A8431F' : '#6E665B';
         ctx.lineWidth = isCrossFolder ? 2.2 : 1.4;
 
         if (lnk.link_type === 'shared_theme') {
@@ -338,13 +391,12 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
           const tw = ctx.measureText(lbl).width + 10;
           ctx.setLineDash([]);
           ctx.fillStyle = '#FAF8F3';
-          ctx.strokeStyle = '#C85A32';
+          ctx.strokeStyle = '#A8431F';
           ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.roundRect(mx - tw / 2, my - 8, tw, 16, 3);
+          drawRoundedRect(ctx, mx - tw / 2, my - 8, tw, 16, 3);
           ctx.fill();
           ctx.stroke();
-          ctx.fillStyle = '#C85A32';
+          ctx.fillStyle = '#A8431F';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(lbl, mx, my);
@@ -355,9 +407,9 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
 
       // Draw nodes
       for (const n of nodes) {
-        const isSel = selectedNodeId === n.id;
-        const isHov = HoveredNodeId === n.id;
-        const isDimmed = HoveredNodeId && !neighbors.has(n.id);
+        const isSel = curSelected === n.id;
+        const isHov = curHovered === n.id;
+        const isDimmed = curHovered && !neighbors.has(n.id);
 
         ctx.save();
         ctx.globalAlpha = isDimmed ? 0.22 : 1;
@@ -393,8 +445,7 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
           : '500 10.5px "Plus Jakarta Sans", sans-serif';
         const lw = ctx.measureText(shortTitle).width + 8;
         ctx.fillStyle = 'rgba(250, 248, 243, 0.92)';
-        ctx.beginPath();
-        ctx.roundRect(n.x - lw / 2, n.y + n.radius + 4, lw, 16, 3);
+        drawRoundedRect(ctx, n.x - lw / 2, n.y + n.radius + 4, lw, 16, 3);
         ctx.fill();
 
         ctx.fillStyle = '#221F1B';
@@ -408,12 +459,38 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
       }
 
       ctx.restore();
-      animId = requestAnimationFrame(tick);
+
+      const isInteracting = Boolean(draggingNodeRef.current || isPanningRef.current);
+      if (isInteracting || totalEnergy >= SETTLE_THRESHOLD) {
+        idleFrames = 0;
+        animId = requestAnimationFrame(tick);
+      } else if (idleFrames < 15) {
+        idleFrames += 1;
+        animId = requestAnimationFrame(tick);
+      }
     };
 
-    animId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(animId);
-  }, [combinedLinks, HoveredNodeId, selectedNodeId, zoom]);
+    const wake = () => {
+      idleFrames = 0;
+      if (animId === null && document.visibilityState !== 'hidden') {
+        animId = requestAnimationFrame(tick);
+      }
+    };
+
+    wakeSimRef.current = wake;
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') wake();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    wake();
+
+    return () => {
+      if (animId !== null) cancelAnimationFrame(animId);
+      ro?.disconnect();
+      document.removeEventListener('visibilitychange', onVisibility);
+      wakeSimRef.current = () => {};
+    };
+  }, []);
 
   const screenToWorld = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -451,12 +528,14 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
       draggingNodeRef.current.y = y;
       draggingNodeRef.current.vx = 0;
       draggingNodeRef.current.vy = 0;
+      wakeSimRef.current();
       return;
     }
     if (isPanningRef.current) {
       panRef.current.x += e.clientX - lastMouseRef.current.x;
       panRef.current.y += e.clientY - lastMouseRef.current.y;
       lastMouseRef.current = { x: e.clientX, y: e.clientY };
+      wakeSimRef.current();
       return;
     }
     let found: string | null = null;
@@ -622,18 +701,29 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
         <div className="lg:col-span-8 relative min-h-[300px] sm:min-h-[390px] border-b lg:border-b-0 lg:border-r border-[#DCD5C7]">
           <canvas
             ref={canvasRef}
-            onMouseDown={handleMouseDown}
+            role="img"
+            aria-label={`Graf global pribadi berisi ${visibleNotes.length} catatan dan ${combinedLinks.length} tautan`}
+            onMouseDown={(e) => {
+              handleMouseDown(e);
+              wakeSimRef.current();
+            }}
             onMouseMove={handleMouseMove}
             onMouseUp={handleMouseUp}
             onMouseLeave={handleMouseUp}
-            onTouchStart={handleTouchStart}
-            onTouchMove={handleTouchMove}
+            onTouchStart={(e) => {
+              handleTouchStart(e);
+              wakeSimRef.current();
+            }}
+            onTouchMove={(e) => {
+              handleTouchMove(e);
+              wakeSimRef.current();
+            }}
             onTouchEnd={handleTouchEnd}
             className="w-full h-[300px] sm:h-[390px] cursor-grab active:cursor-grabbing block touch-none"
           />
 
           {/* Folder Color Legend */}
-          <div className="absolute bottom-3 left-3 bg-[#FAF8F3]/95 border border-[#DCD5C7] rounded p-2 flex flex-wrap items-center gap-3 text-[11px]">
+          <div className="absolute bottom-2.5 left-2.5 bg-[#FAF8F3]/95 border border-[#DCD5C7] rounded p-2 flex flex-wrap items-center gap-2.5 text-[11px] max-w-[260px] sm:max-w-md">
             {userFolders.map((f) => {
               const meta = folderColorMap.get(f.id);
               return (
@@ -648,12 +738,13 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
             })}
           </div>
 
-          {/* Zoom Controls */}
-          <div className="absolute bottom-3 right-3 flex items-center gap-1 bg-[#FAF8F3]/95 border border-[#DCD5C7] rounded p-1">
+          {/* Zoom Controls (Top Right — prevents 375px overlap with bottom-left legend) */}
+          <div className="absolute top-2.5 right-2.5 flex items-center gap-1 bg-[#FAF8F3]/95 border border-[#DCD5C7] rounded p-1 shadow-xs">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.min(2.0, +(z + 0.15).toFixed(2)))}
-              className="p-1 hover:bg-[#EAE5D9] rounded"
+              className="p-1 hover:bg-[#EAE5D9] rounded cursor-pointer"
+              aria-label="Perbesar graf pribadi"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
@@ -663,7 +754,8 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))}
-              className="p-1 hover:bg-[#EAE5D9] rounded"
+              className="p-1 hover:bg-[#EAE5D9] rounded cursor-pointer"
+              aria-label="Perkecil graf pribadi"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
@@ -672,8 +764,10 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
               onClick={() => {
                 setZoom(1);
                 panRef.current = { x: 0, y: 0 };
+                wakeSimRef.current();
               }}
-              className="p-1 hover:bg-[#EAE5D9] rounded"
+              className="p-1 hover:bg-[#EAE5D9] rounded cursor-pointer"
+              aria-label="Reset posisi graf pribadi"
             >
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
@@ -780,17 +874,32 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
 
       {/* Modal: Cross-Folder Manual Link */}
       {showLinkModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="personal-graph-link-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowLinkModal(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+        >
           <div className="bg-[#FAF8F3] border border-[#221F1B] rounded-lg max-w-md w-full p-5 shadow-xl">
-            <h3 className="text-base font-semibold text-[#221F1B] mb-3">
+            <h3
+              id="personal-graph-link-title"
+              className="text-base font-semibold text-[#221F1B] mb-3"
+            >
               Tautkan Catatan
             </h3>
             <form onSubmit={handleSaveCrossFolderLink} className="space-y-3 text-xs">
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="personal-link-source"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Catatan Pertama
                 </label>
                 <select
+                  id="personal-link-source"
                   value={sourceId}
                   onChange={(e) => setSourceId(e.target.value)}
                   className="w-full p-2 rounded bg-[#F4F1EA] border border-[#DCD5C7]"
@@ -804,10 +913,14 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
               </div>
 
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="personal-link-relation"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Jenis Relasi
                 </label>
                 <select
+                  id="personal-link-relation"
                   value={relationLabel}
                   onChange={(e) => setRelationLabel(e.target.value as RelationLabel)}
                   className="w-full p-2 rounded bg-[#F4F1EA] border border-[#DCD5C7]"
@@ -816,14 +929,19 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
                   <option value="memperkuat">Memperkuat</option>
                   <option value="berkontradiksi">Berkontradiksi</option>
                   <option value="perlu_diklarifikasi">Perlu Diklarifikasi</option>
+                  <option value="ambigu">Ambigu</option>
                 </select>
               </div>
 
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="personal-link-target"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Catatan Kedua
                 </label>
                 <select
+                  id="personal-link-target"
                   value={targetId}
                   onChange={(e) => setTargetId(e.target.value)}
                   className="w-full p-2 rounded bg-[#F4F1EA] border border-[#DCD5C7]"
@@ -837,10 +955,14 @@ export const PersonalGlobalGraph: React.FC<PersonalGlobalGraphProps> = ({
               </div>
 
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="personal-link-rationale"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Catatan Relasi
                 </label>
                 <textarea
+                  id="personal-link-rationale"
                   rows={3}
                   required
                   value={rationale}

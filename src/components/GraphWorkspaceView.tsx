@@ -23,6 +23,7 @@ import type {
 import { db, notifyWorkspaceChange } from '../db/localDb';
 import { discoverTeamNoteLinks } from '../services/aiService';
 import { getMemberColorInProject } from '../utils/memberColors';
+import { drawRoundedRect } from '../utils/canvasHelper';
 
 interface GraphWorkspaceViewProps {
   project: ProjectFolder;
@@ -95,13 +96,21 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
   const [manualRelation, setManualRelation] = useState<RelationLabel>('memperkuat');
   const [manualRationale, setManualRationale] = useState<string>('');
 
-  // Camera transform
+  // Camera transform & Canvas performance refs (FN-16)
   const [zoom, setZoom] = useState<number>(1);
   const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const nodesRef = useRef<SimNode[]>([]);
   const draggingNodeRef = useRef<SimNode | null>(null);
   const isPanningRef = useRef<boolean>(false);
   const lastMouseRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const canvasSizeRef = useRef<{ width: number; height: number }>({ width: 640, height: 480 });
+  const wakeSimRef = useRef<() => void>(() => {});
+  const hoveredNodeIdRef = useRef<string | null>(null);
+  const selectedNodeIdRef = useRef<string | null>(null);
+  const selectedLinkIdRef = useRef<string | null>(null);
+  const zoomRef = useRef<number>(1);
+  const colorByRef = useRef<'researcher' | 'note_type'>('researcher');
+  const activeLinksRef = useRef<NoteLink[]>([]);
 
   const activeNotes = useMemo(() => {
     return graphScope === 'workspace' ? projectNotes : allUserNotes;
@@ -109,14 +118,14 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
 
   const activeLinks = useMemo(() => {
     const visibleLinks = links.filter((l) => l.status !== 'rejected');
-    if (graphScope === 'workspace') {
-      return visibleLinks;
-    }
-    // In personal mode, also generate shared-tag links across personal folders
     const noteIdSet = new Set(activeNotes.map((n) => n.id));
     const filtered = visibleLinks.filter(
       (l) => noteIdSet.has(l.source_note_id) && noteIdSet.has(l.target_note_id)
     );
+    if (graphScope === 'workspace') {
+      return filtered;
+    }
+    // In personal mode, also generate shared-tag links across personal folders
     const sharedTagLinks: NoteLink[] = [];
     for (let i = 0; i < activeNotes.length; i++) {
       for (let j = i + 1; j < activeNotes.length; j++) {
@@ -172,34 +181,86 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
         radius: 22,
       };
     });
+    wakeSimRef.current();
   }, [activeNotes, project.members]);
 
-  // Physics loop matching Bayu's Obsidian .obsidian/graph.json parameters
+  // Keep render-loop refs in sync and wake simulation on visual state changes
   useEffect(() => {
-    let animationFrameId: number;
-    let dashOffset = 0;
+    activeLinksRef.current = activeLinks;
+    hoveredNodeIdRef.current = hoveredNodeId;
+    selectedNodeIdRef.current = selectedNodeId;
+    selectedLinkIdRef.current = selectedLinkId;
+    zoomRef.current = zoom;
+    colorByRef.current = colorBy;
+    wakeSimRef.current();
+  }, [activeLinks, hoveredNodeId, selectedNodeId, selectedLinkId, zoom, colorBy]);
+
+  // Close manual link modal on Escape (FN-09 / FN-14)
+  useEffect(() => {
+    if (!showManualLinkModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowManualLinkModal(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showManualLinkModal]);
+
+  // Physics loop with settle/idle stop & ResizeObserver caching (FN-16)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const updateCanvasSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        canvasSizeRef.current = { width: rect.width, height: rect.height };
+      }
+    };
+    updateCanvasSize();
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        updateCanvasSize();
+        wake();
+      });
+      ro.observe(canvas);
+    }
+
+    let animationFrameId: number | null = null;
+    let idleFrames = 0;
 
     // Obsidian graph.json physics constants
     const REPEL_STRENGTH = 3400; // Scaled from repelStrength: 10
     const CENTER_STRENGTH = 0.014; // Scaled from centerStrength: 0.5187
     const LINK_DISTANCE = 195; // Scaled from linkDistance: 250
+    const SETTLE_ENERGY_THRESHOLD = 0.08;
 
     const renderLoop = () => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
+      animationFrameId = null;
+      if (document.visibilityState === 'hidden') return;
+
+      const curCanvas = canvasRef.current;
+      if (!curCanvas) return;
+      const ctx = curCanvas.getContext('2d');
       if (!ctx) return;
 
       const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      if (canvas.width !== Math.floor(rect.width * dpr) || canvas.height !== Math.floor(rect.height * dpr)) {
-        canvas.width = Math.floor(rect.width * dpr);
-        canvas.height = Math.floor(rect.height * dpr);
+      const { width, height } = canvasSizeRef.current;
+      const targetW = Math.max(1, Math.floor(width * dpr));
+      const targetH = Math.max(1, Math.floor(height * dpr));
+      if (curCanvas.width !== targetW || curCanvas.height !== targetH) {
+        curCanvas.width = targetW;
+        curCanvas.height = targetH;
       }
 
-      const width = rect.width;
-      const height = rect.height;
       const nodes = nodesRef.current;
+      const curLinks = activeLinksRef.current;
+      const curHovered = hoveredNodeIdRef.current;
+      const curSelectedNode = selectedNodeIdRef.current;
+      const curSelectedLink = selectedLinkIdRef.current;
+      const curZoom = zoomRef.current;
+      const curColorBy = colorByRef.current;
 
       // 1. Physics Step
       for (let i = 0; i < nodes.length; i++) {
@@ -226,7 +287,7 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
 
       // Spring forces along links
       const nodeById = new Map(nodes.map((n) => [n.id, n]));
-      for (const link of activeLinks) {
+      for (const link of curLinks) {
         const src = nodeById.get(link.source_note_id);
         const tgt = nodeById.get(link.target_note_id);
         if (!src || !tgt) continue;
@@ -248,13 +309,15 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
         }
       }
 
-      // Apply velocity & damping
+      // Apply velocity & damping + compute kinetic energy
+      let totalEnergy = 0;
       for (const n of nodes) {
         if (draggingNodeRef.current?.id === n.id) continue;
         n.vx *= 0.78;
         n.vy *= 0.78;
         n.x += n.vx;
         n.y += n.vy;
+        totalEnergy += Math.abs(n.vx) + Math.abs(n.vy);
       }
 
       // 2. Render Step
@@ -274,31 +337,29 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
       }
 
       ctx.translate(width / 2 + panRef.current.x, height / 2 + panRef.current.y);
-      ctx.scale(zoom, zoom);
-
-      dashOffset -= 0.35;
+      ctx.scale(curZoom, curZoom);
 
       // Determine neighbor set for Obsidian spotlight effect
       const connectedNodeIds = new Set<string>();
-      if (hoveredNodeId) {
-        connectedNodeIds.add(hoveredNodeId);
-        activeLinks.forEach((l) => {
-          if (l.source_note_id === hoveredNodeId) connectedNodeIds.add(l.target_note_id);
-          if (l.target_note_id === hoveredNodeId) connectedNodeIds.add(l.source_note_id);
+      if (curHovered) {
+        connectedNodeIds.add(curHovered);
+        curLinks.forEach((l) => {
+          if (l.source_note_id === curHovered) connectedNodeIds.add(l.target_note_id);
+          if (l.target_note_id === curHovered) connectedNodeIds.add(l.source_note_id);
         });
       }
 
       // Draw edges
-      for (const link of activeLinks) {
+      for (const link of curLinks) {
         const src = nodeById.get(link.source_note_id);
         const tgt = nodeById.get(link.target_note_id);
         if (!src || !tgt) continue;
 
-        const isSelected = selectedLinkId === link.id;
+        const isSelected = curSelectedLink === link.id;
         const isConnectedToHover =
-          !hoveredNodeId ||
-          link.source_note_id === hoveredNodeId ||
-          link.target_note_id === hoveredNodeId;
+          !curHovered ||
+          link.source_note_id === curHovered ||
+          link.target_note_id === curHovered;
 
         ctx.save();
         ctx.globalAlpha = isConnectedToHover ? 1 : 0.18;
@@ -309,7 +370,6 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
 
         if (link.link_type === 'ai_suggested' && link.status === 'pending') {
           ctx.setLineDash([7, 5]);
-          ctx.lineDashOffset = dashOffset;
         } else if (link.status === 'intentionally_unresolved') {
           ctx.setLineDash([3, 3]);
         } else {
@@ -339,8 +399,7 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
         ctx.fillStyle = isSelected ? '#221F1B' : '#FAF8F3';
         ctx.strokeStyle = edgeColor;
         ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.roundRect(midX - pillW / 2, midY - pillH / 2, pillW, pillH, 4);
+        drawRoundedRect(ctx, midX - pillW / 2, midY - pillH / 2, pillW, pillH, 4);
         ctx.fill();
         ctx.stroke();
 
@@ -354,15 +413,15 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
 
       // Draw nodes
       for (const node of nodes) {
-        const isSelected = selectedNodeId === node.id;
-        const isHovered = hoveredNodeId === node.id;
-        const isDimmed = hoveredNodeId && !connectedNodeIds.has(node.id);
+        const isSelected = curSelectedNode === node.id;
+        const isHovered = curHovered === node.id;
+        const isDimmed = curHovered && !connectedNodeIds.has(node.id);
 
         ctx.save();
         ctx.globalAlpha = isDimmed ? 0.22 : 1;
 
         const fillColor =
-          colorBy === 'researcher'
+          curColorBy === 'researcher'
             ? node.authorColor
             : NOTE_TYPE_COLORS[node.noteType] || '#2B5B84';
 
@@ -402,8 +461,7 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
         const labelW = ctx.measureText(shortTitle).width + 10;
 
         ctx.fillStyle = 'rgba(250, 248, 243, 0.92)';
-        ctx.beginPath();
-        ctx.roundRect(node.x - labelW / 2, node.y + node.radius + 5, labelW, 18, 3);
+        drawRoundedRect(ctx, node.x - labelW / 2, node.y + node.radius + 5, labelW, 18, 3);
         ctx.fill();
 
         ctx.fillStyle = '#221F1B';
@@ -418,12 +476,40 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
       }
 
       ctx.restore();
-      animationFrameId = requestAnimationFrame(renderLoop);
+
+      const isInteracting = Boolean(draggingNodeRef.current || isPanningRef.current);
+      if (isInteracting || totalEnergy >= SETTLE_ENERGY_THRESHOLD) {
+        idleFrames = 0;
+        animationFrameId = requestAnimationFrame(renderLoop);
+      } else if (idleFrames < 15) {
+        idleFrames += 1;
+        animationFrameId = requestAnimationFrame(renderLoop);
+      }
     };
 
-    animationFrameId = requestAnimationFrame(renderLoop);
-    return () => cancelAnimationFrame(animationFrameId);
-  }, [activeLinks, colorBy, hoveredNodeId, selectedLinkId, selectedNodeId, zoom]);
+    const wake = () => {
+      idleFrames = 0;
+      if (animationFrameId === null && document.visibilityState !== 'hidden') {
+        animationFrameId = requestAnimationFrame(renderLoop);
+      }
+    };
+
+    wakeSimRef.current = wake;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        wake();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    wake();
+
+    return () => {
+      if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
+      ro?.disconnect();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      wakeSimRef.current = () => {};
+    };
+  }, []);
 
   // Helper to convert mouse coordinates to simulation world coordinates
   const screenToWorld = (clientX: number, clientY: number) => {
@@ -481,6 +567,7 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
       draggingNodeRef.current.y = y;
       draggingNodeRef.current.vx = 0;
       draggingNodeRef.current.vy = 0;
+      wakeSimRef.current();
       return;
     }
 
@@ -490,6 +577,7 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
       panRef.current.x += dx;
       panRef.current.y += dy;
       lastMouseRef.current = { x: e.clientX, y: e.clientY };
+      wakeSimRef.current();
       return;
     }
 
@@ -584,14 +672,13 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
     setIsAiRunning(true);
     setAiStatusBanner(null);
     try {
-      const { links: newLinks, usedLiveApi } = await discoverTeamNoteLinks(
-        project.id,
-        projectNotes,
-        links
-      );
+      const { links: newLinks, usedLiveApi, errorMessage } =
+        await discoverTeamNoteLinks(project.id, projectNotes, links);
       if (newLinks.length === 0) {
         setAiStatusBanner(
-          'Semua pasangan catatan di folder ini sudah memiliki relasi. Tambahkan catatan baru untuk eksplorasi lebih lanjut.'
+          errorMessage
+            ? `${errorMessage} Tidak ada pasangan catatan baru untuk ditautkan.`
+            : 'Semua pasangan catatan yang memenuhi kriteria di folder ini sudah memiliki relasi.'
         );
       } else {
         await db.links.bulkAdd(newLinks);
@@ -599,10 +686,11 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
         await onRefreshData();
         setSelectedLinkId(newLinks[0].id);
         setSelectedNodeId(null);
+        const modeLabel = usedLiveApi
+          ? 'Gemini API (Draf AI)'
+          : 'Heuristik Lokal (Tag/Penulis — Bukan AI)';
         setAiStatusBanner(
-          `Berhasil menemukan ${newLinks.length} benang merah baru antar catatan (${
-            usedLiveApi ? 'Gemini Live API' : 'Ethnographic Co-Thinker Engine'
-          }). Klik garis putus-putus untuk verifikasi.`
+          `${errorMessage ? `${errorMessage} ` : ''}Menambahkan ${newLinks.length} kandidat tautan (${modeLabel}). Klik garis putus-putus untuk tinjauan peneliti.`
         );
       }
     } finally {
@@ -739,12 +827,23 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
         <div className="relative flex-1 min-h-[360px] sm:min-h-[480px]">
           <canvas
             ref={canvasRef}
-            onMouseDown={handleMouseDown}
+            role="img"
+            aria-label={`Graf relasi catatan untuk ${project.title} berisi ${activeNotes.length} catatan dan ${activeLinks.length} tautan`}
+            onMouseDown={(e) => {
+              handleMouseDown(e);
+              wakeSimRef.current();
+            }}
             onMouseMove={handleMouseMove}
             onMouseUp={handleMouseUp}
             onMouseLeave={handleMouseUp}
-            onTouchStart={handleTouchStart}
-            onTouchMove={handleTouchMove}
+            onTouchStart={(e) => {
+              handleTouchStart(e);
+              wakeSimRef.current();
+            }}
+            onTouchMove={(e) => {
+              handleTouchMove(e);
+              wakeSimRef.current();
+            }}
             onTouchEnd={handleTouchEnd}
             className="w-full h-[360px] sm:h-full cursor-grab active:cursor-grabbing block touch-none"
           />
@@ -833,13 +932,14 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
             </div>
           </div>
 
-          {/* Floating Zoom Controls (Bottom Right) */}
-          <div className="absolute bottom-3 right-3 flex items-center gap-1 bg-[#FAF8F3]/95 border border-[#DCD5C7] rounded-md p-1 shadow-xs">
+          {/* Floating Zoom Controls (Top Right — prevents 375px overlap with bottom-left legend) */}
+          <div className="absolute top-2.5 right-2.5 flex items-center gap-1 bg-[#FAF8F3]/95 border border-[#DCD5C7] rounded-md p-1 shadow-xs">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}
-              className="p-1.5 hover:bg-[#EAE5D9] rounded text-[#221F1B]"
+              className="p-1.5 hover:bg-[#EAE5D9] rounded text-[#221F1B] cursor-pointer"
               title="Perbesar"
+              aria-label="Perbesar graf"
             >
               <ZoomIn className="w-4 h-4" />
             </button>
@@ -849,8 +949,9 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(0.45, +(z - 0.15).toFixed(2)))}
-              className="p-1.5 hover:bg-[#EAE5D9] rounded text-[#221F1B]"
+              className="p-1.5 hover:bg-[#EAE5D9] rounded text-[#221F1B] cursor-pointer"
               title="Perkecil"
+              aria-label="Perkecil graf"
             >
               <ZoomOut className="w-4 h-4" />
             </button>
@@ -859,9 +960,11 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
               onClick={() => {
                 setZoom(1);
                 panRef.current = { x: 0, y: 0 };
+                wakeSimRef.current();
               }}
-              className="p-1.5 hover:bg-[#EAE5D9] rounded text-[#221F1B]"
+              className="p-1.5 hover:bg-[#EAE5D9] rounded text-[#221F1B] cursor-pointer"
               title="Reset Posisi"
+              aria-label="Reset posisi dan zoom graf"
             >
               <RotateCcw className="w-4 h-4" />
             </button>
@@ -1106,17 +1209,32 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
 
       {/* Modal: Manual Link Creation */}
       {showManualLinkModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="graph-manual-link-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowManualLinkModal(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+        >
           <div className="bg-[#FAF8F3] border border-[#221F1B] rounded-lg max-w-md w-full p-5 shadow-xl">
-            <h3 className="text-base font-semibold text-[#221F1B] mb-3">
+            <h3
+              id="graph-manual-link-title"
+              className="text-base font-semibold text-[#221F1B] mb-3"
+            >
               Tautkan Catatan
             </h3>
             <form onSubmit={handleCreateManualLink} className="space-y-3 text-xs">
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="graph-link-source"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Catatan Pertama (Sumber)
                 </label>
                 <select
+                  id="graph-link-source"
                   value={manualSourceId}
                   onChange={(e) => setManualSourceId(e.target.value)}
                   className="w-full p-2 rounded bg-[#F4F1EA] border border-[#DCD5C7]"
@@ -1130,10 +1248,14 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
               </div>
 
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="graph-link-relation"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Jenis Hubungan Metodologis
                 </label>
                 <select
+                  id="graph-link-relation"
                   value={manualRelation}
                   onChange={(e) => setManualRelation(e.target.value as RelationLabel)}
                   className="w-full p-2 rounded bg-[#F4F1EA] border border-[#DCD5C7]"
@@ -1148,14 +1270,21 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
                   <option value="perlu_diklarifikasi">
                     Perlu Diklarifikasi (Masih menggantung)
                   </option>
+                  <option value="ambigu">
+                    Ambigu (Sengaja dibiarkan terbuka)
+                  </option>
                 </select>
               </div>
 
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="graph-link-target"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Catatan Kedua (Tujuan)
                 </label>
                 <select
+                  id="graph-link-target"
                   value={manualTargetId}
                   onChange={(e) => setManualTargetId(e.target.value)}
                   className="w-full p-2 rounded bg-[#F4F1EA] border border-[#DCD5C7]"
@@ -1169,10 +1298,14 @@ export const GraphWorkspaceView: React.FC<GraphWorkspaceViewProps> = ({
               </div>
 
               <div>
-                <label className="block font-medium text-[#3D3831] mb-1">
+                <label
+                  htmlFor="graph-link-rationale"
+                  className="block font-medium text-[#3D3831] mb-1"
+                >
                   Catatan Relasi
                 </label>
                 <textarea
+                  id="graph-link-rationale"
                   rows={3}
                   value={manualRationale}
                   onChange={(e) => setManualRationale(e.target.value)}

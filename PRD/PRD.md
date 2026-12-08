@@ -1,7 +1,9 @@
 FIELDNOTES
 Product Requirements Document
-Versi 2.1 — Final · Grounded in Anthropological Epistemology
-Live Demo Phase · Monetisasi ditunda hingga post-launch validation
+Versi 2.1 — Vision & Product Spec · Grounded in Anthropological Epistemology
+> **Catatan Status Implementasi Saat Ini (Prototipe Browser Lokal):**
+> Dokumen PRD ini mendefinisikan visi produk penuh Fieldnotes (termasuk target jangka panjang PWA *offline cold-start*, Supabase Auth + RLS, dan sinkronisasi cloud antar-perangkat). Implementasi kode yang tersedia saat ini adalah **prototipe ruang kerja lokal di browser (IndexedDB + BroadcastChannel antar-tab)** — bukan PWA dan belum terhubung ke backend cloud. Lihat `README.md` dan `docs/architecture/OVERVIEW.md` untuk detail arsitektur yang benar-benar terimplementasi saat ini.
+
 Changelog dari v2.0:
 • Graph View naik ke Should Have dengan dua mode: Personal Graph + Workspace Graph
 • Team Digest dikembalikan — ringkasan faktual catatan tim, bukan interpretasi

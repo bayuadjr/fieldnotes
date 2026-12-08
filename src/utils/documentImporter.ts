@@ -14,6 +14,9 @@ export interface ImportedEthnographicDoc {
   source_file_name: string;
 }
 
+export const MAX_IMPORT_FILE_BYTES = 10 * 1024 * 1024; // 10 MB raw upload cap
+export const MAX_DOCX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024; // 20 MB decompressed XML cap (zip-bomb guard)
+
 /**
  * Extracts plain text paragraphs from a .docx (Office Open XML ZIP archive)
  * using the browser's built-in DecompressionStream API (100% offline, zero external deps).
@@ -44,6 +47,11 @@ async function extractTextFromDocxBuffer(buffer: ArrayBuffer): Promise<string> {
     if (fileName === 'word/document.xml') {
       let xmlString = '';
       if (compressionMethod === 0) {
+        if (compressedSize > MAX_DOCX_UNCOMPRESSED_BYTES) {
+          throw new Error(
+            'Berkas .docx melebihi batas aman ukuran isi dokumen (maks. 20 MB).'
+          );
+        }
         // Uncompressed stored entry
         const rawSlice = bytes.slice(dataStart, dataStart + compressedSize);
         xmlString = new TextDecoder('utf-8').decode(rawSlice);
@@ -73,17 +81,28 @@ async function extractTextFromDocxBuffer(buffer: ArrayBuffer): Promise<string> {
         const reader = ds.readable.getReader();
         const chunks: Uint8Array[] = [];
         let totalLen = 0;
+        let exceededLimit = false;
         try {
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
             if (value) {
-              chunks.push(value);
               totalLen += value.length;
+              if (totalLen > MAX_DOCX_UNCOMPRESSED_BYTES) {
+                exceededLimit = true;
+                await reader.cancel().catch(() => {});
+                break;
+              }
+              chunks.push(value);
             }
           }
         } catch {
           // Stream may end early if descriptor trailing bytes exist; chunks already decoded are valid
+        }
+        if (exceededLimit) {
+          throw new Error(
+            'Berkas .docx melebihi batas aman dekompresi (maks. 20 MB) dan dibatalkan demi keamanan.'
+          );
         }
         const merged = new Uint8Array(totalLen);
         let pos = 0;
@@ -165,7 +184,7 @@ export function parseEthnographicTextIntoStructure(
   let noteType: NoteType = 'observasi';
   let informantName = '';
   let locationDetail = defaultLocation;
-  let observedAt = new Date().toISOString().slice(0, 16);
+  const observedAt = new Date().toISOString().slice(0, 16);
   const tags = new Set<string>(['impor-dokumen']);
 
   // 1. Extract YAML frontmatter if present (.md from Obsidian/Notion)
@@ -360,9 +379,26 @@ export async function importEthnographicFile(
 ): Promise<ImportedEthnographicDoc> {
   const lowerName = file.name.toLowerCase();
 
+  if (file.size === 0) {
+    throw new Error('Berkas kosong dan tidak memiliki teks untuk diimpor.');
+  }
+  if (file.size > MAX_IMPORT_FILE_BYTES) {
+    throw new Error(
+      `Ukuran berkas (${(file.size / (1024 * 1024)).toFixed(1)} MB) melebihi batas impor maksimal 10 MB.`
+    );
+  }
+  if (lowerName.endsWith('.doc')) {
+    throw new Error(
+      'Format biner .doc lama tidak didukung. Simpan ulang dokumen sebagai .docx, .md, atau .txt terlebih dahulu.'
+    );
+  }
+
   if (lowerName.endsWith('.docx')) {
     const arrayBuffer = await file.arrayBuffer();
     const extractedText = await extractTextFromDocxBuffer(arrayBuffer);
+    if (!extractedText.trim()) {
+      throw new Error('Dokumen .docx tidak mengandung teks yang dapat dibaca.');
+    }
     return parseEthnographicTextIntoStructure(
       extractedText,
       file.name,
@@ -370,7 +406,20 @@ export async function importEthnographicFile(
     );
   }
 
-  // .md, .markdown, .txt, or other text-based documents
+  if (
+    !lowerName.endsWith('.md') &&
+    !lowerName.endsWith('.markdown') &&
+    !lowerName.endsWith('.txt')
+  ) {
+    throw new Error(
+      'Format berkas tidak didukung. Gunakan berkas .docx, .md, atau .txt.'
+    );
+  }
+
+  // .md, .markdown, .txt
   const rawText = await file.text();
+  if (!rawText.trim()) {
+    throw new Error('Berkas teks kosong dan tidak memiliki konten untuk diimpor.');
+  }
   return parseEthnographicTextIntoStructure(rawText, file.name, defaultLocation);
 }

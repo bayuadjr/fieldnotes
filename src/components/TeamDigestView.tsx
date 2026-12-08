@@ -18,8 +18,9 @@ export const TeamDigestView: React.FC<TeamDigestViewProps> = ({
 }) => {
   const faultLines = links.filter(
     (l) =>
-      l.relation_label === 'berkontradiksi' ||
-      l.status === 'intentionally_unresolved'
+      l.status !== 'rejected' &&
+      (l.relation_label === 'berkontradiksi' ||
+        l.status === 'intentionally_unresolved')
   );
 
   return (
@@ -43,6 +44,7 @@ export const TeamDigestView: React.FC<TeamDigestViewProps> = ({
               observasi: memberNotes.filter((n) => n.note_type === 'observasi').length,
               wawancara: memberNotes.filter((n) => n.note_type === 'wawancara').length,
               artefak: memberNotes.filter((n) => n.note_type === 'artefak').length,
+              field_insight: memberNotes.filter((n) => n.note_type === 'field_insight').length,
             };
 
             return (
@@ -85,15 +87,18 @@ export const TeamDigestView: React.FC<TeamDigestViewProps> = ({
                     </div>
                   )}
 
-                  <div className="flex items-center gap-2 text-[11px] font-ethno-mono text-[#3D3831]">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-ethno-mono text-[#3D3831]">
                     <span className="px-2 py-0.5 rounded bg-[#FAF8F3] border border-[#DCD5C7]">
-                      { countByType.observasi } Obs
+                      {countByType.observasi} Obs
                     </span>
                     <span className="px-2 py-0.5 rounded bg-[#FAF8F3] border border-[#DCD5C7]">
-                      { countByType.wawancara } Wwc
+                      {countByType.wawancara} Wwc
                     </span>
                     <span className="px-2 py-0.5 rounded bg-[#FAF8F3] border border-[#DCD5C7]">
-                      { countByType.artefak } Art
+                      {countByType.artefak} Art
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-[#FAF8F3] border border-[#DCD5C7]">
+                      {countByType.field_insight} Ins
                     </span>
                   </div>
 
